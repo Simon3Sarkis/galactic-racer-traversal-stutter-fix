@@ -28,6 +28,11 @@
 #include <ctype.h>
 
 static const char* MARK = "; --- written by Glidepath at each launch (glidepath.ini [UE.SystemSettings]) ---";
+// Since 0.2.1 the block also has an end, so the whole block is replaced at each
+// launch: a setting taken out of glidepath.ini leaves Engine.ini too. (Before,
+// only keys still in glidepath.ini were replaced, and a removed one stayed -
+// which kept a crashing setting in Townfall's Engine.ini after its removal.)
+static const char* MARK_END = "; --- end of Glidepath's settings ---";
 
 static void Trim(char* s)
 {
@@ -96,15 +101,28 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
     if (!nSet)
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: [UE.SystemSettings] is empty - Engine.ini not written"); return; }
 
+    // GLIDEPATH: a ConfigFolder starting with "." is relative to the exe's folder, for
+    // games that keep Saved beside the game (Lies of P: ConfigFolder = ..\..)
     char local[MAX_PATH] = "";
-    if (!GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH))
+    if (folder[0] == '.')
+    {
+        DWORD n = GetModuleFileNameA(NULL, local, MAX_PATH);
+        char* slash = n && n < MAX_PATH ? strrchr(local, '\\') : NULL;
+        if (!slash) { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: can't find the game's folder - Engine.ini not written"); return; }
+        *slash = 0;
+    }
+    else if (!GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH))
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: LOCALAPPDATA not set - Engine.ini not written"); return; }
 
     // UE5 uses Saved\Config\Windows, UE4 Saved\Config\WindowsNoEditor
-    char dir[MAX_PATH];
-    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%s\\%s\\Saved\\Config\\WindowsNoEditor", local, folder);
+    char dir[MAX_PATH], raw[MAX_PATH];
+    _snprintf_s(raw, sizeof(raw), _TRUNCATE, "%s\\%s\\Saved\\Config\\WindowsNoEditor", local, folder);
+    if (!GetFullPathNameA(raw, MAX_PATH, dir, NULL)) strcpy_s(dir, sizeof(dir), raw);   // folds the ..\ parts
     if (GetFileAttributesA(dir) == INVALID_FILE_ATTRIBUTES)
-        _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%s\\%s\\Saved\\Config\\Windows", local, folder);
+    {
+        _snprintf_s(raw, sizeof(raw), _TRUNCATE, "%s\\%s\\Saved\\Config\\Windows", local, folder);
+        if (!GetFullPathNameA(raw, MAX_PATH, dir, NULL)) strcpy_s(dir, sizeof(dir), raw);
+    }
     if (!MakeDirs(dir))
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: can't create %s (error %lu)", dir, GetLastError()); return; }
 
@@ -131,10 +149,12 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
     auto writeBlock = [&]() {
         fprintf(o, "%s\r\n", MARK);
         for (int i = 0; i < nSet; ++i) fprintf(o, "%s=%s\r\n", set[i].key, set[i].val);
+        fprintf(o, "%s\r\n", MARK_END);
     };
 
-    bool inSys = false, wrote = false;
-    int kept = 0, replaced = 0;
+    bool inSys = false, wrote = false, inOurBlock = false;
+    bool hasEnd = old && strstr(old, MARK_END) != NULL;   // a block written by 0.2.1 or later
+    int kept = 0, replaced = 0, dropped = 0;
     if (old)
     {
         char* save = NULL;
@@ -143,6 +163,14 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
             char t[1024];
             strncpy_s(t, sizeof(t), line, _TRUNCATE);
             Trim(t);
+            if (inOurBlock)
+            {
+                // last launch's block, start to end, is replaced as a whole
+                if (strcmp(t, MARK_END) == 0) inOurBlock = false;
+                else if (t[0] != '[') { char k[160]; if (KeyOf(t, k, sizeof(k))) ++dropped; continue; }
+                else inOurBlock = false;   // a cut-off block: carry on with the section
+                if (!inOurBlock && t[0] != '[') continue;
+            }
             if (t[0] == '[')
             {
                 inSys = _stricmp(t, "[SystemSettings]") == 0;
@@ -152,7 +180,8 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
             }
             if (inSys)
             {
-                if (strcmp(t, MARK) == 0) continue;   // our previous header
+                if (strcmp(t, MARK) == 0) { if (hasEnd) inOurBlock = true; continue; }   // our previous block
+                if (strcmp(t, MARK_END) == 0) continue;
                 char key[160];
                 if (KeyOf(t, key, sizeof(key)))
                 {
@@ -188,6 +217,6 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
     if (ro) SetFileAttributesA(path, GetFileAttributesA(path) | FILE_ATTRIBUTE_READONLY);
 
     _snprintf_s(summary, summaryN, _TRUNCATE,
-                "UE: %d setting%s written to %s [SystemSettings]%s (%d of the game's own lines kept, %d replaced)%s",
-                nSet, nSet == 1 ? "" : "s", path, oldN ? "" : " (new file)", kept, replaced, ro ? ", still read-only" : "");
+                "UE: %d setting%s written to %s [SystemSettings]%s (%d of the game's own lines kept, %d replaced, %d old Glidepath lines removed)%s",
+                nSet, nSet == 1 ? "" : "s", path, oldN ? "" : " (new file)", kept, replaced, dropped, ro ? ", still read-only" : "");
 }

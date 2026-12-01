@@ -48,6 +48,24 @@ If you used other stutter fixes before, remove them first (another `version.dll`
 SCSKiller's `d3d12.dll` with its traversal fix on), so two tools don't do the same job.
 SCSKiller can stay installed in record-only mode.
 
+## Two options (new in 0.4.0)
+
+The download has two settings files:
+
+- **`glidepath.ini` - Option B (the default): stand-in pipelines.** When the game needs
+  a graphics pipeline that hasn't been built on your PC yet, it gets a stand-in at once
+  and the real one compiles in the background; what it draws appears a few frames late
+  the first time, instead of the frame stalling. This removes most shader hitches even
+  on a first playthrough. Compute pipelines are never stood in for (skipping compute
+  work can leave lasting glitches), so a first playthrough can still show a few short
+  compute-shader hitches - once each, then they are preloaded.
+- **`Option A\glidepath.ini` - Option A: no stand-ins.** If you see anything wrong on
+  screen (objects missing for more than a moment, flicker), copy this one over
+  `glidepath.ini`. Shaders are then recorded in the first session and preloaded from the
+  second, with no pop-in.
+
+Tested with Option B on a cold first boot (every shader cache empty): after the first loading, no frame over 22 ms while racing.
+
 ## How it works
 
 - **GPU memory suballocation** (from Ishimura Patch): the game's small GPU memory
@@ -78,7 +96,7 @@ use mods in online modes.
 
 Everything is in `glidepath.ini` and on by default. **F9** switches the memory fix on
 and off while playing (rising chime = on), **F8** marks a stutter in the log.
-`[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
+`[Shaders] Async = 0` turns the stand-ins off; `[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
 
 ## Building
 
@@ -100,6 +118,10 @@ Marked `GLIDEPATH` in the source.
   probe. Reflex is left to the game.
 - Unreal Engine default settings (`glidepath.default.ini`) and this game's profile
   (`profiles/StarWarsGalacticRacer.ini`).
+- 0.4.0: stand-in pipelines (`[Shaders] Async`, `pso.cpp`); frame timing that falls back to
+  the kernel's present calls when something else takes over DXGI's Present; a controller
+  recorder for automated test runs (`input.cpp`, off unless `[Input] Mode` is set); the last
+  launch's log kept as `glidepath.last-launch.log`.
 
 ## Credits
 
