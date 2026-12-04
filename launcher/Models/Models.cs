@@ -20,7 +20,7 @@ public abstract class Observable : INotifyPropertyChanged
 
 public class RegistryRoot
 {
-    [JsonPropertyName("version")] public string Version { get; set; } = "0.5.6";
+    [JsonPropertyName("version")] public string Version { get; set; } = "0.5.7";
     [JsonPropertyName("games")] public List<ProfileSpec> Games { get; set; } = new();
 }
 
@@ -94,11 +94,48 @@ public class GameEntry : Observable
     public ProfileSpec? Spec { get; set; }
     public int? SteamAppId { get; set; }
 
+    /// <summary>Found by the store/folder scan rather than a ready-made profile or a manual add.</summary>
+    public bool IsScanned { get; set; }
+    public string Store { get; set; } = "";
+    /// <summary>D3D12 | D3D11or12 | D3D11 | Vulkan | Unknown</summary>
+    public string Api { get; set; } = "Unknown";
+    public string AntiCheat { get; set; } = "";
+    /// <summary>False when the exe imports neither winmm.dll nor version.dll, so the game may never load Glidepath.</summary>
+    public bool ProxyImported { get; set; } = true;
+
+    bool _isHidden;
+    public bool IsHidden { get => _isHidden; set { if (Set(ref _isHidden, value)) OnChanged(nameof(HideMenuText)); } }
+    public string HideMenuText => IsHidden ? "Show in library" : "Hide from library";
+
+    public bool HasProfile => Spec != null;
+    /// <summary>Glidepath only works in DirectX 12; unknown counts as maybe.</summary>
+    public bool CanUseGlidepath => Api is "D3D12" or "D3D11or12" or "Unknown";
+    public bool HasAntiCheat => AntiCheat.Length > 0;
+    /// <summary>Known to run in DirectX 12 (the default library list); "Unknown" can still be installed from All games.</summary>
+    public bool IsDx12 => Api is "D3D12" or "D3D11or12";
+
+    public string ApiText => Api switch
+    {
+        "D3D12" => "DirectX 12",
+        "D3D11or12" => "DirectX 11 or 12",
+        "D3D11" => "DirectX 11",
+        "Vulkan" => "Vulkan",
+        "D3D9" => "DirectX 9",
+        "OpenGL" => "OpenGL",
+        _ => "Graphics API unknown",
+    };
+
+    /// <summary>Second line on the cover card.</summary>
+    public string CardSubText => Spec != null || IsCustom ? EngineText
+        : Engine is "UE5" or "UE4" ? EngineText
+        : Engine == "Other" ? ApiText
+        : $"{EngineText} · {ApiText}";
+
     bool _isInstalled;
     public bool IsInstalled { get => _isInstalled; set { if (Set(ref _isInstalled, value)) Status(); } }
     string _installedVersion = "";
     public string InstalledVersion { get => _installedVersion; set { if (Set(ref _installedVersion, value)) Status(); } }
-    string _latestVersion = "0.5.6";
+    string _latestVersion = "0.5.7";
     public string LatestVersion { get => _latestVersion; set { if (Set(ref _latestVersion, value)) Status(); } }
 
     bool _hasPipelinesFile;
@@ -145,7 +182,7 @@ public class GameEntry : Observable
 
     public string StatusText => Install switch
     {
-        InstallState.NotInstalled => "Not installed",
+        InstallState.NotInstalled => !CanUseGlidepath ? $"{ApiText} only" : "Not installed",
         InstallState.UpdateAvailable => $"Update available",
         _ => string.IsNullOrEmpty(InstalledVersion) ? "Installed" : $"Installed · v{InstalledVersion}",
     };
@@ -178,6 +215,8 @@ public class GameEntry : Observable
         "UE5" => "Unreal Engine 5",
         "RE Engine" => "RE Engine",
         "DX12" => "DirectX 12",
+        "Unity" => "Unity",
+        "Other" => "Other engine",
         _ => Engine,
     };
 
@@ -382,4 +421,9 @@ public class AppSettings
     public string Theme { get; set; } = "System";   // System | Light | Dark
     public bool ShowAdvanced { get; set; }
     public List<string> ExtraLibraryFolders { get; set; } = new();
+    /// <summary>Game ids the user hid from the library.</summary>
+    public List<string> HiddenGames { get; set; } = new();
+    /// <summary>dx12 | all | installed | hidden</summary>
+    public string LibraryFilter { get; set; } = "dx12";
+    public bool CheckForUpdates { get; set; } = true;
 }

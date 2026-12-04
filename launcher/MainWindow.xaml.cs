@@ -21,6 +21,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private readonly PrecompileService _precompile;
     private readonly AppSettingsService _settings;
     private readonly CoverService _covers;
+    private readonly UpdateService _updates;
+    private ReleaseInfo? _release;
+    private bool _scanning;
 
     private RegistryRoot _registry = new();
     private HardwareInfo _hw = new();
@@ -47,6 +50,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _ini = new IniService(_paths);
         _precompile = new PrecompileService(_paths);
         _covers = new CoverService(_paths, () => _settings.Current.SteamGridDbKey);
+        _updates = new UpdateService(_paths);
+        foreach (var chip in new[] { FilterDx12, FilterInstalled, FilterAll, FilterHidden })
+            chip.IsChecked = (string)chip.Tag == _settings.Current.LibraryFilter;
+        if (FilterBar.Children.OfType<RadioButton>().All(c => c.IsChecked != true)) FilterDx12.IsChecked = true;
         ChkAdvanced.IsChecked = _settings.Current.ShowAdvanced;
         _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); Toast.Visibility = Visibility.Collapsed; };
         Loaded += async (_, _) => await StartAsync();
@@ -62,6 +69,27 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _hw = await HardwareService.DetectAsync(_paths.PrecompileExe);
         TxtHardware.Text = HardwareLine();
         await RescanAsync();
+
+        string[] args = Environment.GetCommandLineArgs();
+        int u = Array.IndexOf(args, "--updated-from");
+        if (u >= 0)
+        {
+            int older = _games.Count(g => g.Install == InstallState.UpdateAvailable);
+            if (older == 0) ShowToast($"Updated to Glidepath {UpdateService.CurrentVersion}.");
+            else
+            {
+                // stays up until dismissed: the games still run the older Glidepath
+                _release = null;
+                TxtUpdateTitle.Text = $"Updated to Glidepath {UpdateService.CurrentVersion}";
+                TxtUpdateBody.Text = $"{older} {(older == 1 ? "game still uses" : "games still use")} the older version. Update {(older == 1 ? "it" : "them")} now; your settings in each game are kept.";
+                BtnUpdateNow.Content = older == 1 ? "Update 1 game" : $"Update {older} games";
+                BtnUpdateNow.IsEnabled = BtnUpdateLater.IsEnabled = true;
+                ProgUpdate.Visibility = Visibility.Collapsed;
+                UpdateBanner.Visibility = Visibility.Visible;
+            }
+        }
+        else if (_settings.Current.CheckForUpdates)
+            await CheckForUpdateAsync(quiet: true);
     }
 
     string HardwareLine()
@@ -79,7 +107,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         TxtLibrarySub.Text = "Looking for games…";
         string? keep = _game?.Id;
         var extra = _settings.Current.ExtraLibraryFolders.ToList();
-        _games = await Task.Run(() => _discovery.DiscoverGames(_registry, _hw, _warm, extra));
+        _scanning = true;
+        var scanProgress = new Progress<string>(t => TxtLibrarySub.Text = t);
+        try { _games = await Task.Run(() => _discovery.DiscoverGames(_registry, _hw, _warm, extra, scanProgress)); }
+        finally { _scanning = false; }
+        var hidden = new HashSet<string>(_settings.Current.HiddenGames, StringComparer.OrdinalIgnoreCase);
+        foreach (var g in _games) g.IsHidden = hidden.Contains(g.Id);
         ApplyFilter();
         RefreshLibraryHeader();
         GridBatch.ItemsSource = null;
@@ -99,8 +132,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         int installed = _games.Count(g => g.IsInstalled);
         int updates = _games.Count(g => g.Install == InstallState.UpdateAvailable);
-        TxtLibrarySub.Text = _games.Count == 0 ? "No supported games found."
-            : $"{_games.Count} {(_games.Count == 1 ? "game" : "games")} found · Glidepath installed in {installed}";
+        int dx12 = _games.Count(g => !g.IsHidden && (g.IsDx12 || g.IsInstalled || g.HasProfile));
+        TxtLibrarySub.Text = _games.Count == 0 ? "No games found."
+            : $"{_games.Count} {(_games.Count == 1 ? "game" : "games")} found · {dx12} use DirectX 12 · Glidepath installed in {installed}";
+        FilterDx12.Content = $"DirectX 12 ({dx12})";
+        FilterInstalled.Content = $"Glidepath installed ({_games.Count(g => g.IsInstalled && !g.IsHidden)})";
+        FilterAll.Content = $"All games ({_games.Count(g => !g.IsHidden)})";
+        int hiddenCount = _games.Count(g => g.IsHidden);
+        FilterHidden.Content = $"Hidden ({hiddenCount})";
+        FilterHidden.Visibility = hiddenCount > 0 || FilterHidden.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         BtnUpdateAll.Visibility = updates > 0 ? Visibility.Visible : Visibility.Collapsed;
         TxtUpdateAll.Text = updates == 1 ? "Update 1 game" : $"Update {updates} games";
         EmptyLibrary.Visibility = _games.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -110,9 +150,20 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         string q = TxtSearch.Text.Trim();
         SearchHint.Visibility = q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        var list = q.Length == 0 ? _games
-            : _games.Where(g => g.Name.Contains(q, StringComparison.CurrentCultureIgnoreCase) ||
-                                g.EngineText.Contains(q, StringComparison.CurrentCultureIgnoreCase)).ToList();
+        string filter = FilterBar.Children.OfType<RadioButton>().FirstOrDefault(c => c.IsChecked == true)?.Tag as string ?? "dx12";
+        IEnumerable<GameEntry> shown = filter switch
+        {
+            "hidden" => _games.Where(g => g.IsHidden),
+            "installed" => _games.Where(g => !g.IsHidden && g.IsInstalled),
+            "all" => _games.Where(g => !g.IsHidden),
+            _ => _games.Where(g => !g.IsHidden && (g.IsDx12 || g.IsInstalled || g.HasProfile)),
+        };
+        // ready-made setups and installed games first, then the rest by name
+        shown = shown.OrderByDescending(g => g.IsInstalled || g.HasProfile).ThenBy(g => g.Name, StringComparer.CurrentCultureIgnoreCase);
+        var list = q.Length == 0 ? shown.ToList()
+            : shown.Where(g => g.Name.Contains(q, StringComparison.CurrentCultureIgnoreCase) ||
+                               g.EngineText.Contains(q, StringComparison.CurrentCultureIgnoreCase) ||
+                               g.Store.Contains(q, StringComparison.CurrentCultureIgnoreCase)).ToList();
         GameGrid.ItemsSource = list;
         if (_games.Count > 0 && list.Count == 0)
         {
@@ -121,12 +172,33 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         else
         {
-            EmptyLibrary.Visibility = _games.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            TxtEmptyTitle.Text = "No supported games found";
+            EmptyLibrary.Visibility = !_scanning && list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            TxtEmptyTitle.Text = _games.Count == 0 ? "No games found" : "No games in this list";
         }
     }
 
     void TxtSearch_TextChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
+
+    void Filter_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || sender is not RadioButton { Tag: string tag }) return;
+        _settings.Current.LibraryFilter = tag;
+        try { _settings.Save(); } catch { }
+        ApplyFilter();
+        RefreshLibraryHeader();
+    }
+
+    void CardMenuHide_Click(object sender, RoutedEventArgs e)
+    {
+        if (Tagged(sender) is not { } g) return;
+        g.IsHidden = !g.IsHidden;
+        _settings.Current.HiddenGames.RemoveAll(id => string.Equals(id, g.Id, StringComparison.OrdinalIgnoreCase));
+        if (g.IsHidden) _settings.Current.HiddenGames.Add(g.Id);
+        try { _settings.Save(); } catch { }
+        ApplyFilter();
+        RefreshLibraryHeader();
+        ShowToast(g.IsHidden ? $"{g.Name} hidden. Find it under “Hidden”." : $"{g.Name} is back in the library.");
+    }
     async void Rescan_Click(object sender, RoutedEventArgs e) { await RescanAsync(); ShowToast("Looked for games again."); }
 
     // ------------------------------------------------------------------ navigation
@@ -196,7 +268,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _discovery.RefreshGameStatus(g, _hw, _warm);
 
         TxtGameTitle.Text = g.Name;
-        TxtGameSub.Text = $"{g.EngineText}   ·   {g.StatusLong}";
+        TxtGameSub.Text = $"{g.CardSubText}   ·   {g.StatusLong}";
         HeroInitials.Text = g.Initials;
         UpdateArt();
         g.PropertyChanged -= Game_PropertyChanged;
@@ -217,7 +289,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         };
         MenuUninstall.IsEnabled = g.IsInstalled;
         MenuRemoveGame.Visibility = g.IsCustom ? Visibility.Visible : Visibility.Collapsed;
-        ConflictList.ItemsSource = g.Conflicts.ToList();
+        ConflictList.ItemsSource = Warnings(g);
         NotInstalledNote.Visibility = g.IsInstalled ? Visibility.Collapsed : Visibility.Visible;
 
         var setups = g.Spec?.Variants.Count > 0
@@ -228,7 +300,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 new() { Label = "Other DirectX 12 game (general)", File = "Generic-DX12.ini" },
             };
         CmbSetup.ItemsSource = setups;
-        CmbSetup.SelectedIndex = !g.IsCustom || g.Engine.StartsWith("UE") ? 0 : 1;
+        CmbSetup.SelectedIndex = g.Spec?.Variants.Count > 0 || g.Engine.StartsWith("UE") ? 0 : 1;
 
         LoadSettings();
         RefreshSession();
@@ -239,6 +311,23 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         GameScroll.ScrollToTop();
         NavLibrary.IsChecked = true;
         ShowPage(Page.Game);
+    }
+
+    static List<string> Warnings(GameEntry g)
+    {
+        var list = new List<string>();
+        if (!g.CanUseGlidepath)
+            list.Add($"This game uses {g.ApiText}, not DirectX 12. Glidepath only works in DirectX 12 games, so it won't do anything here.");
+        else if (g.Api == "D3D11or12")
+            list.Add("This game can run in DirectX 11 or 12. Glidepath only works when the game runs in DirectX 12 (check the game's graphics settings or launch options).");
+        if (g.HasAntiCheat)
+            list.Add($"This game uses {g.AntiCheat}. Anti-cheat may stop Glidepath from loading, and adding files to an online game can get your account banned. Only use it where the game allows mods, such as offline modes.");
+        if (g.IsScanned && !g.ProxyImported)
+            list.Add($"This game's program doesn't load winmm.dll or version.dll, the two names Glidepath can use. It may never start Glidepath. Check for a glidepath.log in the game folder after playing.");
+        if (g.IsScanned && g.CanUseGlidepath && !g.HasProfile)
+            list.Add($"There's no ready-made setup for this game yet, so it gets the general {(g.Engine.StartsWith("UE") ? "Unreal Engine" : "DirectX 12")} setup. If it misbehaves, uninstall it from the ⋯ menu.");
+        list.AddRange(g.Conflicts);
+        return list;
     }
 
     void Game_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -266,6 +355,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             ("Game program", g.ExeName),
             ("Glidepath file", $"{g.ProxyDll} (the game loads it as a Windows DLL of that name)"),
             ("Engine", g.EngineText),
+            ("Graphics", g.ApiText),
+            ("Found in", string.IsNullOrEmpty(g.Store) ? (g.IsCustom ? "Added by you" : "Game folder") : g.Store),
+            ("Anti-cheat", g.HasAntiCheat ? g.AntiCheat : "None found"),
             ("Installed version", string.IsNullOrEmpty(g.InstalledVersion) ? (g.IsInstalled ? "unknown" : "not installed") : "v" + g.InstalledVersion),
             ("Newest version", "v" + g.LatestVersion),
             ("Steam app ID", g.SteamAppId?.ToString() ?? "not a Steam game (or not found)"),
@@ -419,6 +511,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     void Install_Click(object sender, RoutedEventArgs e)
     {
         if (_game == null) return;
+        if (!_game.IsInstalled && (!_game.CanUseGlidepath || _game.HasAntiCheat))
+        {
+            string why = !_game.CanUseGlidepath ? $"{_game.Name} uses {_game.ApiText}, so Glidepath won't do anything in it."
+                                                 : $"{_game.Name} uses {_game.AntiCheat}. Using mods online can get your account banned.";
+            if (MessageBox.Show(this, why + "\n\nInstall Glidepath anyway?", "Install Glidepath", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK)
+                return;
+        }
         if (_rows.Any(r => r.IsDirty) && !SaveSettings()) return;
         try
         {
@@ -736,7 +835,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         string oldKey = _settings.Current.SteamGridDbKey;
         var folders = _settings.Current.ExtraLibraryFolders.ToList();
         var w = new AppSettingsWindow(_settings, _paths) { Owner = this };
-        if (w.ShowDialog() != true) return;
+        bool ok = w.ShowDialog() == true;
+        if (w.UpdateFound) { NavLibrary.IsChecked = true; ShowPage(Page.Library); await CheckForUpdateAsync(quiet: true); }
+        if (!ok) return;
         if (w.ClearCoverCache || oldKey != _settings.Current.SteamGridDbKey)
         {
             foreach (var g in _games) { g.Cover = null; g.Hero = null; }
@@ -797,6 +898,74 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         StatGrid.Columns = w >= 1050 ? 4 : w >= 600 ? 2 : 1;
         ShaderStatGrid.Columns = w >= 980 ? 3 : 1;
+    }
+
+    // ------------------------------------------------------------------ app updates
+
+    async Task CheckForUpdateAsync(bool quiet)
+    {
+        try
+        {
+            _release = await _updates.CheckAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!quiet) ShowToast("Couldn't check for updates: " + ex.Message, error: true);
+            return;
+        }
+        if (_release == null)
+        {
+            UpdateBanner.Visibility = Visibility.Collapsed;
+            if (!quiet) ShowToast($"You have the newest Glidepath ({UpdateService.CurrentVersion}).");
+            return;
+        }
+        TxtUpdateTitle.Text = $"Glidepath {_release.Version} is available";
+        TxtUpdateBody.Text = _updates.CanSelfUpdate
+            ? $"You have {UpdateService.CurrentVersion}. Updating replaces this app and its game setups; your games keep their settings until you update them."
+            : $"You have {UpdateService.CurrentVersion}. This copy runs from the source folder, so download the new version from GitHub.";
+        BtnUpdateNow.Content = _updates.CanSelfUpdate ? "Update now" : "Download";
+        BtnUpdateNow.IsEnabled = BtnUpdateLater.IsEnabled = true;
+        ProgUpdate.Visibility = Visibility.Collapsed;
+        UpdateBanner.Visibility = Visibility.Visible;
+    }
+
+    async void UpdateNow_Click(object sender, RoutedEventArgs e)
+    {
+        if (_release == null)
+        {
+            // after a self-update the bar offers to update the games
+            UpdateBanner.Visibility = Visibility.Collapsed;
+            UpdateAll_Click(sender, e);
+            return;
+        }
+        if (!_updates.CanSelfUpdate) { OpenUrl(_release.PageUrl); return; }
+        if (_prepareCts != null) { ShowToast("Wait until shaders are prepared, or cancel that first.", error: true); return; }
+        if (!ConfirmLeave()) return;
+        BtnUpdateNow.IsEnabled = BtnUpdateLater.IsEnabled = false;
+        ProgUpdate.Visibility = Visibility.Visible;
+        var progress = new Progress<(double pct, string text)>(p => { ProgUpdate.Value = p.pct; TxtUpdateBody.Text = p.text; });
+        try
+        {
+            await _updates.InstallAsync(_release, progress, CancellationToken.None);
+            _rows.Clear();
+            Application.Current.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            ProgUpdate.Visibility = Visibility.Collapsed;
+            BtnUpdateNow.IsEnabled = BtnUpdateLater.IsEnabled = true;
+            TxtUpdateBody.Text = "The update didn't finish. Nothing was changed.";
+            ShowError("Couldn't update Glidepath: " + ex.Message + $"\n\nYou can download it yourself from {UpdateService.ReleasesPage}");
+        }
+    }
+
+    void UpdateNotes_Click(object sender, RoutedEventArgs e) =>
+        OpenUrl(_release?.PageUrl ?? $"https://github.com/{UpdateService.Repo}/releases/tag/v{UpdateService.CurrentVersion}");
+    void UpdateLater_Click(object sender, RoutedEventArgs e) => UpdateBanner.Visibility = Visibility.Collapsed;
+
+    static void OpenUrl(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
     }
 
     // ------------------------------------------------------------------ messages

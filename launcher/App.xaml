@@ -11,6 +11,34 @@
             <BooleanToVisibilityConverter x:Key="BoolToVis"/>
             <local:InverseBoolToVisConverter x:Key="InverseBoolToVis"/>
 
+            <!-- Filter tab: a rounded chip, accent when selected -->
+            <Style x:Key="FilterChip" TargetType="RadioButton">
+                <Setter Property="Margin" Value="0,0,8,8"/>
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="FontSize" Value="13"/>
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RadioButton">
+                            <Border x:Name="chip" CornerRadius="15" Padding="14,6" BorderThickness="1"
+                                    Background="{DynamicResource ControlFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                                <ContentPresenter VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="chip" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/>
+                                </Trigger>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="chip" Property="Background" Value="{DynamicResource AccentFillColorDefaultBrush}"/>
+                                    <Setter TargetName="chip" Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource TextOnAccentFillColorPrimaryBrush}"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
             <!-- Text styles (Windows 11 type ramp) -->
             <Style x:Key="TitleText" TargetType="TextBlock">
                 <Setter Property="FontSize" Value="28"/>

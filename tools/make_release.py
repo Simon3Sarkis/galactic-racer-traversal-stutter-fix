@@ -15,7 +15,9 @@ out = root / "dist" / "release" / f"Glidepath-{version}.zip"
 out.parent.mkdir(parents=True, exist_ok=True)
 top = f"Glidepath-{version}/"
 files = [(pub / "GlidepathManager.exe", "GlidepathManager.exe"),
-         (root / "dist" / "winmm.dll", "winmm.dll"),
+         # shipped as glidepath.dll so Windows never loads it into the Manager itself;
+         # the Manager copies it into each game as winmm.dll or version.dll
+         (root / "dist" / "winmm.dll", "glidepath.dll"),
          (root / "dist" / "glidepath-precompile.exe", "glidepath-precompile.exe"),
          (root / "README.md", "README.md"),
          (root / "LICENSE", "LICENSE")]

@@ -25,7 +25,7 @@ public class AppPaths
         ProfilesDir = Path.Combine(RootDir, "profiles");
         DistDir = Path.Combine(RootDir, "dist");
         PrecompileExe = FirstExisting(Path.Combine(AppContext.BaseDirectory, "glidepath-precompile.exe"), Path.Combine(DistDir, "glidepath-precompile.exe"));
-        CoreDll = FirstExisting(Path.Combine(DistDir, "winmm.dll"), Path.Combine(AppContext.BaseDirectory, "winmm.dll"));
+        CoreDll = FirstExisting(Path.Combine(DistDir, "winmm.dll"), Path.Combine(AppContext.BaseDirectory, "glidepath.dll"), Path.Combine(AppContext.BaseDirectory, "winmm.dll"));
 
         AppDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GlidepathManager");
         Directory.CreateDirectory(AppDataDir);
@@ -75,8 +75,10 @@ public class GameDiscoveryService
     public void SaveCustomGames(List<CustomGameRecord> games) =>
         File.WriteAllText(_paths.CustomGamesPath, JsonSerializer.Serialize(games, new JsonSerializerOptions { WriteIndented = true }));
 
-    public List<GameEntry> DiscoverGames(RegistryRoot registry, HardwareInfo hw, Dictionary<string, WarmRecord> warmRecords, IEnumerable<string> extraRoots)
+    public List<GameEntry> DiscoverGames(RegistryRoot registry, HardwareInfo hw, Dictionary<string, WarmRecord> warmRecords, IEnumerable<string> extraRoots,
+                                        IProgress<string>? progress = null)
     {
+        var scanned = new ScanService(_paths).Scan(extraRoots, progress);
         _steamInstallDirs = null;
         var roots = GetGameSearchRoots(extraRoots);
         var results = new List<GameEntry>();
@@ -97,6 +99,7 @@ public class GameDiscoveryService
                 LatestVersion = registry.Version,
                 SteamAppId = spec.SteamAppId ?? FindSteamAppId(binDir),
                 HasRecipesAvailable = !string.IsNullOrEmpty(spec.RecipesFile) && File.Exists(Path.Combine(_paths.ProfilesDir, spec.RecipesFile)),
+                Api = "D3D12",
             };
             RefreshGameStatus(entry, hw, warmRecords);
             results.Add(entry);
@@ -118,6 +121,41 @@ public class GameDiscoveryService
                 ProxyDll = custom.ProxyDll,
                 LatestVersion = registry.Version,
                 SteamAppId = FindSteamAppId(binDir),
+            };
+            RefreshGameStatus(entry, hw, warmRecords);
+            results.Add(entry);
+        }
+
+        // everything else the stores and game folders list
+        foreach (var s in scanned)
+        {
+            string exeDir = Path.GetDirectoryName(s.ExePath) ?? "";
+            var known = results.FirstOrDefault(r =>
+                string.Equals(r.BinDir, exeDir, StringComparison.OrdinalIgnoreCase) ||
+                r.BinDir.StartsWith(s.InstallDir + "\\", StringComparison.OrdinalIgnoreCase));
+            if (known != null)
+            {
+                if (known.Store.Length == 0) known.Store = s.Store;
+                known.AntiCheat = s.AntiCheat;
+                known.SteamAppId ??= s.SteamAppId;
+                if (known.Api == "Unknown") known.Api = s.Api;
+                continue;
+            }
+            var entry = new GameEntry
+            {
+                Id = s.Id,
+                Name = s.Name,
+                Engine = s.Engine,
+                IsScanned = true,
+                Store = s.Store,
+                Api = s.Api,
+                AntiCheat = s.AntiCheat,
+                ProxyImported = s.ProxyImported,
+                ExeName = Path.GetFileName(s.ExePath),
+                BinDir = exeDir,
+                ProxyDll = s.ProxyDll,
+                LatestVersion = registry.Version,
+                SteamAppId = s.SteamAppId,
             };
             RefreshGameStatus(entry, hw, warmRecords);
             results.Add(entry);
@@ -239,7 +277,7 @@ public class GameDiscoveryService
         return map;
     }
 
-    static IEnumerable<string> SteamAppsFolders()
+    public static IEnumerable<string> SteamAppsFolders()
     {
         var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
@@ -264,7 +302,7 @@ public class GameDiscoveryService
         return found.Where(Directory.Exists);
     }
 
-    static IEnumerable<string> SafeDrives()
+    public static IEnumerable<string> SafeDrives()
     {
         foreach (var d in DriveInfo.GetDrives())
         {

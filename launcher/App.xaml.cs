@@ -11,6 +11,8 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // the exe left behind by the last self-update (it was still running then)
+        try { UpdateService.CleanUpOldFiles(); } catch { }
         Settings = new AppSettingsService(new AppPaths());
         ApplyTheme(Settings.Current.Theme);
         DispatcherUnhandledException += OnUnhandled;

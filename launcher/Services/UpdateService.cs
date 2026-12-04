@@ -1,0 +1,164 @@
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Reflection;
+using System.Text.Json;
+
+namespace GlidepathManager.Services;
+
+public record ReleaseInfo(string Version, string Title, string Notes, string PageUrl, string ZipUrl, long ZipSize);
+
+/// <summary>
+/// Checks GitHub for a newer Glidepath release and installs it over this copy of the app:
+/// download the zip, unpack it beside the app, move the running exe aside (Windows allows
+/// renaming a running exe), copy the new files in, start the new app and close this one.
+/// </summary>
+public class UpdateService
+{
+    public const string Repo = "Simon3Sarkis/glidepath";
+    public static string ReleasesPage => $"https://github.com/{Repo}/releases/latest";
+
+    private static readonly HttpClient Http = CreateClient();
+    private readonly AppPaths _paths;
+
+    public UpdateService(AppPaths paths) => _paths = paths;
+
+    static HttpClient CreateClient()
+    {
+        var c = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        c.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("GlidepathManager", CurrentVersion));
+        c.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        return c;
+    }
+
+    public static string CurrentVersion
+    {
+        get
+        {
+            var v = Assembly.GetExecutingAssembly().GetName().Version;
+            return v == null ? "0.0.0" : $"{v.Major}.{v.Minor}.{v.Build}";
+        }
+    }
+
+    /// <summary>The app folder holds the whole package (profiles beside the exe), so it can update itself.</summary>
+    public bool CanSelfUpdate =>
+        string.Equals(Path.GetFullPath(_paths.RootDir).TrimEnd('\\'), Path.GetFullPath(AppContext.BaseDirectory).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+        && Environment.ProcessPath != null;
+
+    /// <summary>The newest release when it is newer than this app; null when up to date. Throws when offline.</summary>
+    public async Task<ReleaseInfo?> CheckAsync()
+    {
+        using var resp = await Http.GetAsync($"https://api.github.com/repos/{Repo}/releases/latest");
+        resp.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var r = doc.RootElement;
+        string tag = r.GetProperty("tag_name").GetString() ?? "";
+        string version = tag.TrimStart('v', 'V');
+        if (Models.GameEntry.VersionCompare(version, CurrentVersion) <= 0) return null;
+        string zipUrl = ""; long size = 0;
+        foreach (var a in r.GetProperty("assets").EnumerateArray())
+        {
+            string name = a.GetProperty("name").GetString() ?? "";
+            if (name.StartsWith("Glidepath-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                zipUrl = a.GetProperty("browser_download_url").GetString() ?? "";
+                size = a.GetProperty("size").GetInt64();
+                break;
+            }
+        }
+        return new ReleaseInfo(version, r.GetProperty("name").GetString() ?? tag, r.GetProperty("body").GetString() ?? "",
+                               r.GetProperty("html_url").GetString() ?? ReleasesPage, zipUrl, size);
+    }
+
+    /// <summary>Downloads and installs the release, then starts the new app. The caller closes this one.</summary>
+    public async Task InstallAsync(ReleaseInfo release, IProgress<(double pct, string text)> progress, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(release.ZipUrl)) throw new InvalidOperationException("The release has no Glidepath zip to download.");
+        var uri = new Uri(release.ZipUrl);
+        if (uri.Scheme != "https" || !(uri.Host.EndsWith("github.com") || uri.Host.EndsWith("githubusercontent.com")))
+            throw new InvalidOperationException("The download isn't on GitHub, so it wasn't used.");
+
+        string appDir = AppContext.BaseDirectory.TrimEnd('\\');
+        string work = Path.Combine(_paths.AppDataDir, "update");
+        if (Directory.Exists(work)) Directory.Delete(work, true);
+        Directory.CreateDirectory(work);
+        string zip = Path.Combine(work, $"Glidepath-{release.Version}.zip");
+
+        // 1. download
+        using (var resp = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct))
+        {
+            resp.EnsureSuccessStatusCode();
+            long total = resp.Content.Headers.ContentLength ?? release.ZipSize;
+            await using var src = await resp.Content.ReadAsStreamAsync(ct);
+            await using var dst = File.Create(zip);
+            var buf = new byte[1 << 16];
+            long got = 0; int n;
+            while ((n = await src.ReadAsync(buf, ct)) > 0)
+            {
+                await dst.WriteAsync(buf.AsMemory(0, n), ct);
+                got += n;
+                if (total > 0) progress.Report((got * 90.0 / total, $"Downloading… {got / 1048576.0:F0} of {total / 1048576.0:F0} MB"));
+            }
+        }
+
+        // 2. unpack and check it is a Glidepath package
+        progress.Report((92, "Unpacking…"));
+        string unpack = Path.Combine(work, "files");
+        ZipFile.ExtractToDirectory(zip, unpack);
+        string pkg = Directory.GetFiles(unpack, "GlidepathManager.exe", SearchOption.AllDirectories)
+                              .Select(Path.GetDirectoryName).FirstOrDefault(d => File.Exists(Path.Combine(d!, "profiles", "registry.json")))
+                     ?? throw new InvalidOperationException("The download doesn't look like a Glidepath package.");
+
+        // 3. check we may write here
+        string probe = Path.Combine(appDir, ".write-test");
+        try { File.WriteAllText(probe, ""); File.Delete(probe); }
+        catch (UnauthorizedAccessException)
+        {
+            throw new UnauthorizedAccessException($"Windows doesn't allow changing files in {appDir}. Move the Glidepath folder somewhere you own (for example Documents), or download the update yourself.");
+        }
+
+        // 4. swap files: running exe moved aside first, then everything copied over
+        progress.Report((95, "Installing…"));
+        string exe = Environment.ProcessPath!;
+        string old = exe + ".old";
+        if (File.Exists(old)) File.Delete(old);
+        File.Move(exe, old);
+        try
+        {
+            foreach (string file in Directory.GetFiles(pkg, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(pkg, file);
+                string target = Path.Combine(appDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target, true);
+            }
+        }
+        catch
+        {
+            if (!File.Exists(exe) && File.Exists(old)) File.Move(old, exe);   // put the old app back
+            throw;
+        }
+
+        // the DLL used to ship as winmm.dll beside the app; it's glidepath.dll now
+        string oldDll = Path.Combine(appDir, "winmm.dll");
+        if (File.Exists(Path.Combine(appDir, "glidepath.dll")) && File.Exists(oldDll) && IniService.IsGlidepathDll(oldDll))
+            try { File.Delete(oldDll); } catch { }
+
+        progress.Report((100, "Restarting…"));
+        Process.Start(new ProcessStartInfo(exe, $"--updated-from {CurrentVersion}") { UseShellExecute = false, WorkingDirectory = appDir });
+        try { Directory.Delete(work, true); } catch { }
+    }
+
+    /// <summary>Removes the exe left behind by the last update (it was still running then).</summary>
+    public static void CleanUpOldFiles()
+    {
+        if (Environment.ProcessPath is not string exe) return;
+        string old = exe + ".old";
+        for (int i = 0; i < 10 && File.Exists(old); i++)
+        {
+            try { File.Delete(old); } catch { Thread.Sleep(300); }
+        }
+    }
+}

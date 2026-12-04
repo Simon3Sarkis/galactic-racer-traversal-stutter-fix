@@ -18,6 +18,9 @@ public partial class AppSettingsWindow : Window
     /// <summary>True when the user asked for all covers to be downloaded again.</summary>
     public bool ClearCoverCache { get; private set; }
 
+    /// <summary>True when "Check now" found a newer release; the main window shows the update bar.</summary>
+    public bool UpdateFound { get; private set; }
+
     public AppSettingsWindow(AppSettingsService settings, AppPaths paths)
     {
         InitializeComponent();
@@ -30,6 +33,7 @@ public partial class AppSettingsWindow : Window
         if (CmbTheme.SelectedItem == null) CmbTheme.SelectedIndex = 0;
 
         TxtKey.Password = settings.Current.SteamGridDbKey;
+        ChkUpdates.IsChecked = settings.Current.CheckForUpdates;
         foreach (var f in settings.Current.ExtraLibraryFolders) LstFolders.Items.Add(f);
         LstFolders.SelectionChanged += (_, _) => BtnRemoveFolder.IsEnabled = LstFolders.SelectedItem != null;
 
@@ -63,6 +67,21 @@ public partial class AppSettingsWindow : Window
     {
         ClearCoverCache = true;
         TxtClearNote.Visibility = Visibility.Visible;
+    }
+
+    async void CheckNow_Click(object sender, RoutedEventArgs e)
+    {
+        BtnCheckNow.IsEnabled = false;
+        TxtCheckResult.Text = "Checking…";
+        try
+        {
+            var release = await new UpdateService(_paths).CheckAsync();
+            UpdateFound = release != null;
+            TxtCheckResult.Text = release == null ? $"✓ You have the newest version ({UpdateService.CurrentVersion})."
+                                                  : $"Glidepath {release.Version} is available. Close this window to update.";
+        }
+        catch (Exception ex) { TxtCheckResult.Text = "Couldn't reach GitHub: " + ex.Message; }
+        BtnCheckNow.IsEnabled = true;
     }
 
     void AddFolder_Click(object sender, RoutedEventArgs e)
@@ -100,6 +119,7 @@ public partial class AppSettingsWindow : Window
         _settings.Current.Theme = SelectedTheme;
         _settings.Current.SteamGridDbKey = TxtKey.Password.Trim();
         _settings.Current.ExtraLibraryFolders = LstFolders.Items.Cast<string>().ToList();
+        _settings.Current.CheckForUpdates = ChkUpdates.IsChecked == true;
         try { _settings.Save(); }
         catch (Exception ex)
         {

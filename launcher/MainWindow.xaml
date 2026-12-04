@@ -154,6 +154,32 @@
         <Grid x:Name="LibraryPage" Grid.Row="1">
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Margin="28,12,4,24">
+                    <!-- New Glidepath version -->
+                    <Border x:Name="UpdateBanner" Visibility="Collapsed" CornerRadius="8" Padding="16,12" Margin="0,0,16,16" BorderThickness="1"
+                            Background="{DynamicResource SystemFillColorAttentionBackgroundBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="&#xE896;" Style="{StaticResource IconText}" FontSize="18" Margin="0,2,14,0" VerticalAlignment="Top"
+                                       Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                <TextBlock x:Name="TxtUpdateTitle" Style="{StaticResource SectionText}"/>
+                                <TextBlock x:Name="TxtUpdateBody" Style="{StaticResource CaptionText}" Margin="0,2,0,0"/>
+                                <ProgressBar x:Name="ProgUpdate" Height="4" Margin="0,8,0,0" Maximum="100" Visibility="Collapsed"/>
+                            </StackPanel>
+                            <WrapPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
+                                <Button x:Name="BtnUpdateNow" Content="Update now" Style="{DynamicResource AccentButtonStyle}" Click="UpdateNow_Click" Margin="0,0,8,0"/>
+                                <Button x:Name="BtnUpdateNotes" Content="What's new" Click="UpdateNotes_Click" Margin="0,0,8,0"/>
+                                <Button x:Name="BtnUpdateLater" Style="{StaticResource IconButton}" Click="UpdateLater_Click" ToolTip="Not now" AutomationProperties.Name="Not now">
+                                    <TextBlock Text="&#xE711;" Style="{StaticResource IconText}" FontSize="12"/>
+                                </Button>
+                            </WrapPanel>
+                        </Grid>
+                    </Border>
+
                     <Grid Margin="0,0,16,4">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -171,7 +197,28 @@
                             </StackPanel>
                         </Button>
                     </Grid>
-                    <TextBlock x:Name="TxtHardware" Style="{StaticResource CaptionText}" Margin="0,0,16,20" Opacity="0.85"/>
+                    <TextBlock x:Name="TxtHardware" Style="{StaticResource CaptionText}" Margin="0,0,16,14" Opacity="0.85"/>
+
+                    <!-- Which games to show -->
+                    <Grid Margin="0,0,16,16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <WrapPanel x:Name="FilterBar">
+                            <RadioButton x:Name="FilterDx12" Style="{StaticResource FilterChip}" GroupName="filter" Tag="dx12" Checked="Filter_Checked"
+                                         ToolTip="Games that use DirectX 12 (or may), so Glidepath can work in them."/>
+                            <RadioButton x:Name="FilterInstalled" Style="{StaticResource FilterChip}" GroupName="filter" Tag="installed" Checked="Filter_Checked"
+                                         ToolTip="Games that have Glidepath installed."/>
+                            <RadioButton x:Name="FilterAll" Style="{StaticResource FilterChip}" GroupName="filter" Tag="all" Checked="Filter_Checked"
+                                         ToolTip="Every game found on this PC, including DirectX 11 and Vulkan games Glidepath can't help."/>
+                            <RadioButton x:Name="FilterHidden" Style="{StaticResource FilterChip}" GroupName="filter" Tag="hidden" Checked="Filter_Checked"
+                                         ToolTip="Games you hid. Right-click one to show it again."/>
+                        </WrapPanel>
+                        <Button Grid.Column="1" Style="{StaticResource InfoButton}" Click="Info_Click" VerticalAlignment="Center"
+                                Tag="How games are found|Glidepath reads the game lists of Steam, Epic, GOG, Ubisoft Connect, the EA app, Battle.net, Rockstar and Xbox, and looks inside common game folders (X:\Games, Epic Games, GOG Games) and the folders you add in App settings.&#x0a;&#x0a;For each game it reads the game's program to tell its engine (Unreal Engine 4 or 5, Unity, RE Engine…) and whether it uses DirectX 12. Glidepath only works in DirectX 12 games, so the first tab shows those.&#x0a;&#x0a;Games with a ready-made Glidepath setup get it; every other game gets a general setup for its engine.&#x0a;&#x0a;Missing a game? Use + in the top bar and pick its .exe. Right-click a game to hide it."
+                                ToolTip="How games are found"/>
+                    </Grid>
 
                     <ItemsControl x:Name="GameGrid" Focusable="False" SizeChanged="GameGrid_SizeChanged">
                         <ItemsControl.ItemsPanel>
@@ -191,6 +238,8 @@
                                             <Separator/>
                                             <MenuItem Header="Choose cover picture…" Click="CardMenuCover_Click" Tag="{Binding}"/>
                                             <MenuItem Header="Download cover again" Click="CardMenuRefreshCover_Click" Tag="{Binding}"/>
+                                            <Separator/>
+                                            <MenuItem Header="{Binding HideMenuText}" Click="CardMenuHide_Click" Tag="{Binding}"/>
                                         </ContextMenu>
                                     </Button.ContextMenu>
                                     <StackPanel>
@@ -232,7 +281,7 @@
                                         </Grid>
                                         <TextBlock Text="{Binding Name}" Margin="2,8,2,0" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap"
                                                    MaxHeight="36" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
-                                        <TextBlock Text="{Binding EngineText}" Margin="2,2,2,0" Style="{StaticResource CaptionText}" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Text="{Binding CardSubText}" Margin="2,2,2,0" Style="{StaticResource CaptionText}" TextTrimming="CharacterEllipsis"/>
                                     </StackPanel>
                                 </Button>
                             </DataTemplate>

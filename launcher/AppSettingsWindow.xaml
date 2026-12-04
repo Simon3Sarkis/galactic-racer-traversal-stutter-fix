@@ -69,16 +69,42 @@
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="Extra game folders" Style="{StaticResource SectionText}" VerticalAlignment="Center"/>
                             <Button Style="{StaticResource InfoButton}" Click="Info_Click"
-                                    Tag="Extra game folders|Glidepath already looks in every Steam library, plus the usual Epic, GOG and Xbox folders on each drive.&#x0a;&#x0a;If a supported game is installed somewhere else, add the folder that holds it (or the folder above several games). Only folders you add here are searched, a few levels deep.&#x0a;&#x0a;For a single game you can also use the + button in the top bar and pick its .exe."
+                                    Tag="Extra game folders|Glidepath already finds games from Steam, Epic, GOG, Ubisoft, EA, Battle.net, Rockstar and Xbox, plus common game folders on every drive (such as Games and Program Files\Epic Games).&#x0a;&#x0a;If a game is installed somewhere else, add the folder that holds it (or the folder above several games). Only folders you add here are searched, a few levels deep.&#x0a;&#x0a;For a single game you can also use the + button in the top bar and pick its .exe."
                                     ToolTip="Where Glidepath looks for games"/>
                         </StackPanel>
                         <TextBlock Style="{StaticResource CaptionText}" Margin="0,2,0,10"
-                                   Text="Steam, Epic, GOG and Xbox folders are found automatically. Add other places here."/>
+                                   Text="Steam, Epic, GOG, Ubisoft, EA, Battle.net, Rockstar and Xbox games are found automatically. Add other places here."/>
                         <ListBox x:Name="LstFolders" MinHeight="40" MaxHeight="160" Margin="0,0,0,8"/>
                         <WrapPanel>
                             <Button Content="Add folder…" Click="AddFolder_Click" Margin="0,0,8,0"/>
                             <Button x:Name="BtnRemoveFolder" Content="Remove" Click="RemoveFolder_Click" IsEnabled="False"/>
                         </WrapPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Updates -->
+                <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="Updates" Style="{StaticResource SectionText}" VerticalAlignment="Center"/>
+                                    <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                            Tag="Updates|When the app starts it asks GitHub (github.com/Simon3Sarkis/glidepath) whether a newer Glidepath has been released. Nothing else is sent.&#x0a;&#x0a;If there is one, a bar at the top offers “Update now”. That downloads the release, replaces this app and its game setups, and restarts the app. Your games are not changed until you click “Update games” in the library, and they keep the settings you chose."
+                                            ToolTip="How updates work"/>
+                                </StackPanel>
+                                <TextBlock Text="Check GitHub for a newer Glidepath when the app starts." Style="{StaticResource CaptionText}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="ChkUpdates" Grid.Column="1" Style="{StaticResource ToggleSwitch}" VerticalAlignment="Center"/>
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <Button x:Name="BtnCheckNow" Content="Check now" Click="CheckNow_Click" MinWidth="96"/>
+                            <TextBlock x:Name="TxtCheckResult" Style="{StaticResource CaptionText}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

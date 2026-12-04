@@ -24,14 +24,18 @@ for their old downloads but won't get new releases.
 
 The download comes with **Glidepath Manager**, a Windows app that does the setup for you:
 
-- finds your games (Steam, Epic, GOG, Xbox and folders you add) and shows them with
-  their cover art;
+- finds every installed game (Steam, Epic, GOG, Ubisoft, EA, Battle.net, Rockstar, Xbox,
+  common game folders and folders you add), works out which ones run in DirectX 12, and
+  shows them with their cover art;
+- warns before installing into a game that isn't DirectX 12 or uses anti-cheat;
 - installs, updates and uninstalls Glidepath in each game with one click;
 - shows every setting in plain words, with a **(!)** button that explains what it does,
   its default, and when a change takes effect;
 - shows what happened in your last session: frame rate, worst frame, each stutter and
   its likely cause;
-- prepares shaders for every game in one go after a graphics driver update.
+- prepares shaders for every game in one go after a graphics driver update;
+- updates itself: when a new release is out, a bar at the top offers **Update now**, then
+  **Update games** brings each game up to the new version with its settings kept.
 
 Covers come from Steam automatically. A free [SteamGridDB](https://www.steamgriddb.com)
 API key (App settings) is optional and adds community artwork.
@@ -43,12 +47,16 @@ API key (App settings) is optional and adds community artwork.
 2. Run `GlidepathManager.exe`. No .NET install needed.
 3. Click a game, then **Install Glidepath**. Start the game as usual.
 
+Later versions install themselves from inside the app (turn the check off in App settings
+if you prefer). Coming from 0.5.6 or older, download this release once by hand; after that
+it updates itself.
+
 Uninstalling from the Manager removes only Glidepath's own files. A Glidepath DLL is never
 written over another mod's file of the same name.
 
-**Manual install** (without the Manager): copy `winmm.dll` and the game's profile from
-`profiles/` (renamed to `glidepath.ini`) next to the game's `.exe`. For Galactic Racer and
-Stellar Blade, rename `winmm.dll` to `version.dll`.
+**Manual install** (without the Manager): copy `glidepath.dll` next to the game's `.exe`
+and rename it `winmm.dll` (for Galactic Racer and Stellar Blade: `version.dll`), then copy
+the game's profile from `profiles/` there as `glidepath.ini`.
 
 ## Games with a ready-made profile
 
@@ -63,8 +71,8 @@ Stellar Blade, rename `winmm.dll` to `version.dll`.
 | The First Berserker: Khazan | Unreal Engine 4 |
 | RESIDENT EVIL 4 (Remake) | RE Engine |
 
-Other DirectX 12 games: use **+** in the Manager and pick the game's `.exe`; it gets a
-general setup. **WILD HEARTS** still uses its own 0.6.0 download for now
+Other DirectX 12 games show up in the library by themselves and get a general setup (if
+one is missing, use **+** and pick its `.exe`). **WILD HEARTS** still uses its own 0.6.0 download for now
 ([wild-hearts-stutter-fix](https://github.com/Simon3Sarkis/wild-hearts-stutter-fix)).
 
 Games with anti-tamper protection that stops foreign DLLs (for example PRAGMATA) can't use
@@ -96,6 +104,10 @@ and hooks only Direct3D 12.
 - DLL: `build.bat` (Visual Studio or Build Tools 2022, "Desktop development with C++").
   Output: `dist\winmm.dll` and the same file as `dist\version.dll`.
 - Manager: `launcher\build_launcher.bat` (.NET 10 SDK).
+- Release zip: `python tools\make_release.py` (after both builds). The Manager's updater
+  downloads the `Glidepath-<version>.zip` asset of the newest GitHub release, so a release
+  needs that zip attached, and `MOD_VERSION` (`glidepath.cpp`), `profiles\registry.json`
+  and the `Version` in `launcher\GlidepathManager.csproj` raised together.
 
 ## Changes from Ishimura Patch
 
