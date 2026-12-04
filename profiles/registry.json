@@ -1,0 +1,215 @@
+{
+  "version": "0.5.6",
+  "games": [
+    {
+      "id": "star-wars-galactic-racer",
+      "name": "STAR WARS Galactic Racer",
+      "engine": "UE5",
+      "exeName": "SWGR-Win64-Shipping.exe",
+      "relativeBinDir": "Griffin\\Binaries\\Win64",
+      "folderHints": [
+        "STAR WARS Galactic Racer"
+      ],
+      "proxyDll": "version.dll",
+      "defaultProfile": "StarWarsGalacticRacer.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "StarWarsGalacticRacer.ini"
+        },
+        {
+          "label": "Stand-in shaders (experimental)",
+          "file": "StarWarsGalacticRacer-OptionB.ini"
+        },
+        {
+          "label": "Build shaders ahead + stand-ins (experimental)",
+          "file": "StarWarsGalacticRacer-Ahead.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Installs as version.dll. Keeps the game on the V-Cache cores of dual-die X3D CPUs for smoother frame pacing."
+    },
+    {
+      "id": "lies-of-p",
+      "name": "Lies of P",
+      "engine": "UE4",
+      "exeName": "LOP-Win64-Shipping.exe",
+      "relativeBinDir": "LiesofP\\Binaries\\Win64",
+      "folderHints": [
+        "Lies of P"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "LiesOfP.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "LiesOfP.ini"
+        },
+        {
+          "label": "Stand-in shaders (experimental)",
+          "file": "LiesOfP-OptionB.ini"
+        }
+      ],
+      "recipesFile": "recipes\\lies-of-p.recipes.bin",
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Comes with a shader recipe file, so shaders can be built before the game asks for them."
+    },
+    {
+      "id": "re4-remake",
+      "name": "RESIDENT EVIL 4 (Remake)",
+      "engine": "RE Engine",
+      "exeName": "re4.exe",
+      "relativeBinDir": "",
+      "folderHints": [
+        "RESIDENT EVIL 4  BIOHAZARD RE4",
+        "Resident Evil 4"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "RE4.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "RE4.ini"
+        },
+        {
+          "label": "Stand-in shaders (experimental)",
+          "file": "RE4-OptionB.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Works next to the RE4RS upscaler mod (stand-in shaders turn themselves off when it is present)."
+    },
+    {
+      "id": "hellblade-2",
+      "name": "Senua's Saga: Hellblade II",
+      "engine": "UE5",
+      "exeName": "Hellblade2-Win64-Shipping.exe",
+      "relativeBinDir": "Hellblade2\\Binaries\\Win64",
+      "folderHints": [
+        "Senua's Saga Hellblade II"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "Hellblade2.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "Hellblade2.ini"
+        },
+        {
+          "label": "Stand-in shaders (experimental)",
+          "file": "Hellblade2-OptionB.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Graphics memory pooling, Unreal streaming settings and remembered shaders."
+    },
+    {
+      "id": "stellar-blade",
+      "name": "Stellar Blade",
+      "engine": "UE4",
+      "exeName": "SB-Win64-Shipping.exe",
+      "relativeBinDir": "SB\\Binaries\\Win64",
+      "folderHints": [
+        "StellarBlade",
+        "Stellar Blade"
+      ],
+      "proxyDll": "version.dll",
+      "defaultProfile": "StellarBlade.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "StellarBlade.ini"
+        },
+        {
+          "label": "Stand-in shaders (experimental)",
+          "file": "StellarBlade-OptionB.ini"
+        },
+        {
+          "label": "Traversal stutter only (lightest)",
+          "file": "StellarBlade-TraversalOnly.ini"
+        }
+      ],
+      "recipesFile": "recipes\\stellar-blade.recipes.bin",
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Installs as version.dll so it works next to winmm.dll mods such as CPS. Comes with a shader recipe file."
+    },
+    {
+      "id": "cronos",
+      "name": "Cronos: The New Dawn",
+      "engine": "UE5",
+      "exeName": "Cronos-Win64-Shipping.exe",
+      "relativeBinDir": "Cronos\\Binaries\\Win64",
+      "folderHints": [
+        "Cronos. The New Dawn",
+        "Cronos The New Dawn"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "Cronos.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "Cronos.ini"
+        },
+        {
+          "label": "Stand-in shaders (experimental)",
+          "file": "Cronos-OptionB.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Graphics memory pooling and remembered shaders. Unreal engine tweaks are off for this game."
+    },
+    {
+      "id": "townfall",
+      "name": "Silent Hill: Townfall",
+      "engine": "UE5",
+      "exeName": "Townfall-Win64-Shipping.exe",
+      "relativeBinDir": "Townfall\\Binaries\\Win64",
+      "folderHints": [
+        "Townfall",
+        "Silent Hill Townfall"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "Townfall.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "Townfall.ini"
+        },
+        {
+          "label": "Stand-in shaders (experimental)",
+          "file": "Townfall-OptionB.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Graphics memory pooling (including screen buffers) and Unreal streaming settings."
+    },
+    {
+      "id": "khazan",
+      "name": "The First Berserker: Khazan",
+      "engine": "UE4",
+      "exeName": "BBQ-Win64-Shipping.exe",
+      "relativeBinDir": "BBQ\\Binaries\\Win64",
+      "folderHints": [
+        "The First Berserker Khazan",
+        "The First Berserker Khazan\\The First Berserker Khazan",
+        "The First Berserker_ Khazan"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "Khazan.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "Khazan.ini"
+        }
+      ],
+      "recipesFile": "recipes\\khazan.recipes.bin",
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Comes with a shader recipe file, so shaders can be built before the game asks for them."
+    }
+  ]
+}

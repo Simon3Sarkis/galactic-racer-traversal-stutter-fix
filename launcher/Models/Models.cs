@@ -1,0 +1,385 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
+using System.Windows.Media;
+
+namespace GlidepathManager.Models;
+
+public abstract class Observable : INotifyPropertyChanged
+{
+    public event PropertyChangedEventHandler? PropertyChanged;
+    protected void OnChanged([CallerMemberName] string? p = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(p));
+    protected bool Set<T>(ref T field, T value, [CallerMemberName] string? p = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return false;
+        field = value;
+        OnChanged(p);
+        return true;
+    }
+}
+
+public class RegistryRoot
+{
+    [JsonPropertyName("version")] public string Version { get; set; } = "0.5.6";
+    [JsonPropertyName("games")] public List<ProfileSpec> Games { get; set; } = new();
+}
+
+public class ProfileVariant
+{
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("file")] public string File { get; set; } = "";
+}
+
+public class ProfileSpec
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("engine")] public string Engine { get; set; } = "DX12";
+    [JsonPropertyName("exeName")] public string ExeName { get; set; } = "";
+    [JsonPropertyName("relativeBinDir")] public string RelativeBinDir { get; set; } = "";
+    [JsonPropertyName("folderHints")] public List<string> FolderHints { get; set; } = new();
+    [JsonPropertyName("proxyDll")] public string ProxyDll { get; set; } = "winmm.dll";
+    [JsonPropertyName("defaultProfile")] public string DefaultProfile { get; set; } = "";
+    [JsonPropertyName("variants")] public List<ProfileVariant> Variants { get; set; } = new();
+    [JsonPropertyName("recipesFile")] public string? RecipesFile { get; set; }
+    [JsonPropertyName("githubRepo")] public string? GithubRepo { get; set; }
+    [JsonPropertyName("notes")] public string Notes { get; set; } = "";
+    [JsonPropertyName("steamAppId")] public int? SteamAppId { get; set; }
+}
+
+public class CustomGameRecord
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Engine { get; set; } = "UE5";
+    public string ExePath { get; set; } = "";
+    public string ProxyDll { get; set; } = "winmm.dll";
+}
+
+public class WarmRecord
+{
+    public string DriverVersion { get; set; } = "";
+    public string GpuName { get; set; } = "";
+    public int PipelinesBuilt { get; set; }
+    public int PipelinesTotal { get; set; }
+    public long PipelinesFileSize { get; set; }
+    public DateTime WarmedAtUtc { get; set; }
+}
+
+public class HardwareInfo
+{
+    public string CpuName { get; set; } = "Unknown CPU";
+    public int LogicalProcessors { get; set; }
+    public bool IsDualCcdX3D { get; set; }
+    public uint BigL3MB { get; set; }
+    public uint SmallL3MB { get; set; }
+    public string GpuName { get; set; } = "";
+    public string DriverVersion { get; set; } = "unknown";
+    public ulong VramMB { get; set; }
+}
+
+public enum InstallState { NotInstalled, UpToDate, UpdateAvailable }
+public enum ShaderState { NotRecorded, Ready, NeedsPreparing }
+
+public class GameEntry : Observable
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Engine { get; set; } = "DX12";
+    public bool IsCustom { get; set; }
+    public string ExeName { get; set; } = "";
+    public string BinDir { get; set; } = "";
+    public string ExePath => string.IsNullOrEmpty(BinDir) ? "" : System.IO.Path.Combine(BinDir, ExeName);
+    public string ProxyDll { get; set; } = "winmm.dll";
+    public ProfileSpec? Spec { get; set; }
+    public int? SteamAppId { get; set; }
+
+    bool _isInstalled;
+    public bool IsInstalled { get => _isInstalled; set { if (Set(ref _isInstalled, value)) Status(); } }
+    string _installedVersion = "";
+    public string InstalledVersion { get => _installedVersion; set { if (Set(ref _installedVersion, value)) Status(); } }
+    string _latestVersion = "0.5.6";
+    public string LatestVersion { get => _latestVersion; set { if (Set(ref _latestVersion, value)) Status(); } }
+
+    bool _hasPipelinesFile;
+    public bool HasPipelinesFile { get => _hasPipelinesFile; set { if (Set(ref _hasPipelinesFile, value)) Status(); } }
+    long _pipelinesBytes;
+    public long PipelinesBytes { get => _pipelinesBytes; set { if (Set(ref _pipelinesBytes, value)) OnChanged(nameof(PipelinesSizeText)); } }
+    bool _hasRecipesInstalled;
+    public bool HasRecipesInstalled { get => _hasRecipesInstalled; set { if (Set(ref _hasRecipesInstalled, value)) OnChanged(nameof(RecipesText)); } }
+    bool _hasRecipesAvailable;
+    public bool HasRecipesAvailable { get => _hasRecipesAvailable; set { if (Set(ref _hasRecipesAvailable, value)) OnChanged(nameof(RecipesText)); } }
+    string _cacheDetail = "";
+    /// <summary>Why the shaders need preparing (or that they are ready), in plain words.</summary>
+    public string CacheDetail { get => _cacheDetail; set { if (Set(ref _cacheDetail, value)) Status(); } }
+    bool _needsRebake;
+    public bool NeedsRebake { get => _needsRebake; set { if (Set(ref _needsRebake, value)) Status(); } }
+    bool _selectedForBatch;
+    public bool SelectedForBatch { get => _selectedForBatch; set => Set(ref _selectedForBatch, value); }
+
+    public List<string> Conflicts { get; set; } = new();
+    public WarmRecord? LastWarm { get; set; }
+
+    ImageSource? _cover;
+    public ImageSource? Cover { get => _cover; set { if (Set(ref _cover, value)) OnChanged(nameof(HasCover)); } }
+    public bool HasCover => _cover != null;
+    ImageSource? _hero;
+    public ImageSource? Hero { get => _hero; set => Set(ref _hero, value); }
+    bool _coverLoading;
+    public bool CoverLoading { get => _coverLoading; set => Set(ref _coverLoading, value); }
+
+    public string Initials
+    {
+        get
+        {
+            var words = Name.Split(new[] { ' ', ':', '-', '_' }, StringSplitOptions.RemoveEmptyEntries)
+                            .Where(w => char.IsLetterOrDigit(w[0])).ToList();
+            if (words.Count == 0) return "?";
+            return string.Concat(words.Take(2).Select(w => char.ToUpperInvariant(w[0])));
+        }
+    }
+
+    public InstallState Install => !IsInstalled ? InstallState.NotInstalled
+        : string.IsNullOrEmpty(InstalledVersion) || VersionCompare(InstalledVersion, LatestVersion) >= 0 ? InstallState.UpToDate
+        : InstallState.UpdateAvailable;
+
+    public string StatusText => Install switch
+    {
+        InstallState.NotInstalled => "Not installed",
+        InstallState.UpdateAvailable => $"Update available",
+        _ => string.IsNullOrEmpty(InstalledVersion) ? "Installed" : $"Installed · v{InstalledVersion}",
+    };
+
+    public string StatusLong => Install switch
+    {
+        InstallState.NotInstalled => "Glidepath is not installed in this game.",
+        InstallState.UpdateAvailable => $"Glidepath v{InstalledVersion} is installed. v{LatestVersion} is available.",
+        _ => string.IsNullOrEmpty(InstalledVersion) ? "Glidepath is installed." : $"Glidepath v{InstalledVersion} is installed and up to date.",
+    };
+
+    public ShaderState Shaders => !HasPipelinesFile ? ShaderState.NotRecorded : NeedsRebake ? ShaderState.NeedsPreparing : ShaderState.Ready;
+
+    public string ShaderText => Shaders switch
+    {
+        ShaderState.NotRecorded => "No shaders recorded yet",
+        ShaderState.NeedsPreparing => "Shaders need preparing",
+        _ => "Shaders prepared",
+    };
+
+    public string PipelinesSizeText => HasPipelinesFile ? $"{PipelinesBytes / (1024.0 * 1024.0):F0} MB" : "None yet";
+
+    public string RecipesText => HasRecipesInstalled ? "Installed"
+        : HasRecipesAvailable ? "Available (installed with Glidepath)"
+        : "Not available for this game";
+
+    public string EngineText => Engine switch
+    {
+        "UE4" => "Unreal Engine 4",
+        "UE5" => "Unreal Engine 5",
+        "RE Engine" => "RE Engine",
+        "DX12" => "DirectX 12",
+        _ => Engine,
+    };
+
+    void Status()
+    {
+        OnChanged(nameof(Install)); OnChanged(nameof(StatusText)); OnChanged(nameof(StatusLong));
+        OnChanged(nameof(Shaders)); OnChanged(nameof(ShaderText));
+    }
+
+    public static int VersionCompare(string a, string b)
+    {
+        Version.TryParse(a, out var va);
+        Version.TryParse(b, out var vb);
+        if (va == null || vb == null) return string.Compare(a, b, StringComparison.Ordinal);
+        return va.CompareTo(vb);
+    }
+}
+
+/// <summary>A setting row in the editor: the definition plus the value being edited.</summary>
+public class SettingRow : Observable
+{
+    public SettingDef Def { get; }
+    public string Original { get; private set; }
+    public bool PresentInFile { get; private set; }
+
+    public SettingRow(SettingDef def, string? fileValue)
+    {
+        Def = def;
+        PresentInFile = fileValue != null;
+        Original = Normalize(fileValue ?? def.Default);
+        _value = Original;
+    }
+
+    public string Label => Def.Label;
+    public string Info => Def.Info;
+    public bool IsToggle => Def.Kind == SettingKind.Toggle;
+    public bool IsChoice => Def.Kind == SettingKind.Choice;
+    public bool IsNumber => Def.Kind == SettingKind.Number;
+    public bool IsText => Def.Kind == SettingKind.Text;
+    public SettingOption[] Options => Def.Options ?? Array.Empty<SettingOption>();
+    public string Unit => Def.Unit;
+    public bool Experimental => Def.Experimental;
+    public string IniName => $"[{Def.Section}] {Def.Key}";
+    public string InfoFooter =>
+        $"{IniName} · default: {DefaultLabel}" + (Def.LiveReload ? " · applies while playing" : " · applies at next launch");
+
+    string DefaultLabel => Def.Kind switch
+    {
+        SettingKind.Toggle => Def.Default == "1" ? "on" : "off",
+        SettingKind.Choice => Options.FirstOrDefault(o => o.Value.Equals(Def.Default, StringComparison.OrdinalIgnoreCase))?.Label ?? Def.Default,
+        _ => string.IsNullOrEmpty(Def.Default) ? "empty" : Def.Default,
+    };
+
+    string _value;
+    public string Value
+    {
+        get => _value;
+        set
+        {
+            if (Set(ref _value, Normalize(value)))
+            {
+                OnChanged(nameof(IsOn)); OnChanged(nameof(SelectedOption)); OnChanged(nameof(IsDirty)); OnChanged(nameof(NumberError));
+            }
+        }
+    }
+
+    public bool IsOn
+    {
+        get => _value == "1";
+        set => Value = value ? "1" : "0";
+    }
+
+    public SettingOption? SelectedOption
+    {
+        get => Options.FirstOrDefault(o => o.Value.Equals(_value, StringComparison.OrdinalIgnoreCase))
+               ?? (Options.Length > 0 && _value.Length == 0 ? Options[0] : null);
+        set { if (value != null) Value = value.Value; }
+    }
+
+    public string NumberError
+    {
+        get
+        {
+            if (!IsNumber) return "";
+            if (!int.TryParse(_value, out int n)) return "Enter a whole number";
+            if (n < Def.Min || n > Def.Max) return $"Allowed: {Def.Min}–{Def.Max}";
+            return "";
+        }
+    }
+
+    public bool IsValid => NumberError.Length == 0;
+    public bool IsDirty => !string.Equals(_value, Original, StringComparison.OrdinalIgnoreCase);
+
+    public void Reload(string? fileValue)
+    {
+        PresentInFile = fileValue != null;
+        Original = Normalize(fileValue ?? Def.Default);
+        _value = Original;
+        OnChanged(nameof(Value)); OnChanged(nameof(IsOn)); OnChanged(nameof(SelectedOption)); OnChanged(nameof(IsDirty)); OnChanged(nameof(NumberError));
+    }
+
+    string Normalize(string v)
+    {
+        v = (v ?? "").Trim();
+        int semi = v.IndexOf(';');
+        if (semi >= 0) v = v[..semi].Trim();
+        if (Def.Kind == SettingKind.Toggle)
+            return v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase) || v.Equals("on", StringComparison.OrdinalIgnoreCase) ? "1"
+                 : int.TryParse(v, out int n) && n != 0 ? "1" : "0";
+        if (Def.Kind == SettingKind.Choice && Def.Key.Equals("CacheCores", StringComparison.OrdinalIgnoreCase))
+            return v.Equals("auto", StringComparison.OrdinalIgnoreCase) ? "auto"
+                 : v == "1" || v.Equals("on", StringComparison.OrdinalIgnoreCase) || v.Equals("true", StringComparison.OrdinalIgnoreCase) ? "1" : "0";
+        return v;
+    }
+}
+
+public class SettingGroupView : Observable
+{
+    public SettingGroup Group { get; }
+    public List<SettingRow> Rows { get; }
+    public SettingGroupView(SettingGroup g, List<SettingRow> rows) { Group = g; Rows = rows; }
+    public string Title => Group.Title;
+    public string Glyph => Group.Glyph;
+    public string Summary => Group.Summary;
+}
+
+public class StatsWindow
+{
+    public int WindowIndex { get; set; }
+    public string Period => $"{(WindowIndex - 1) * 30 / 60}:{(WindowIndex - 1) * 30 % 60:00} – {WindowIndex * 30 / 60}:{WindowIndex * 30 % 60:00}";
+    public int Frames { get; set; }
+    public double AvgMs { get; set; }
+    public double Fps => AvgMs > 0 ? 1000.0 / AvgMs : 0;
+    public double WorstMs { get; set; }
+    public int Hitches { get; set; }
+    public int Creates { get; set; }
+    public double CreateMs { get; set; }
+    public double ResidencyWaitMs { get; set; }
+    public int Pipelines { get; set; }
+    public int VramMB { get; set; }
+    public int VramBudgetMB { get; set; }
+    public string VramText => VramBudgetMB > 0 ? $"{VramMB / 1024.0:F1} / {VramBudgetMB / 1024.0:F1} GB" : $"{VramMB} MB";
+}
+
+public class HitchEvent
+{
+    public double FrameMs { get; set; }
+    public int Creates { get; set; }
+    public int Committed { get; set; }
+    public int Suballocated { get; set; }
+    public double CreateMs { get; set; }
+    public double ResidencyWaitMs { get; set; }
+    public int Pipelines { get; set; }
+    public double PipelinesMs { get; set; }
+    public string TopThreads { get; set; } = "";
+    public double EndTimeSec { get; set; }
+    public string When => $"{(int)EndTimeSec / 60}:{(int)EndTimeSec % 60:00}";
+
+    /// <summary>The most likely cause, in plain words, from what the frame spent its time on.</summary>
+    public string Cause
+    {
+        get
+        {
+            if (PipelinesMs >= Math.Max(10, ResidencyWaitMs) && PipelinesMs > CreateMs) return "Shader building";
+            if (ResidencyWaitMs >= 10 || CreateMs >= 10) return "Graphics memory requests";
+            if (Creates > 50) return "Graphics memory requests";
+            return "Other (game's own work)";
+        }
+    }
+}
+
+public class LogSummary
+{
+    public bool HasLog { get; set; }
+    public string LogPath { get; set; } = "";
+    public DateTime LogTime { get; set; }
+    public string VersionLine { get; set; } = "";
+    public string ParsedVersion { get; set; } = "";
+    public string GpuLine { get; set; } = "";
+    public string CacheCoresLine { get; set; } = "";
+    public string ShadersLine { get; set; } = "";
+    public string AheadLine { get; set; } = "";
+    public string SubSummaryLine { get; set; } = "";
+    public double OverallAvgMs { get; set; }
+    public double OverallWorstMs { get; set; }
+    public int TotalHitches { get; set; }
+    public int TotalFrames { get; set; }
+    public int ShadersAsked { get; set; }
+    public int ShadersServed { get; set; }
+    public int ShadersCompiled { get; set; }
+    public int Marks { get; set; }
+    public int CrashCount { get; set; }
+    public List<string> CrashFiles { get; set; } = new();
+    public List<StatsWindow> StatsWindows { get; set; } = new();
+    public List<HitchEvent> TopHitches { get; set; } = new();
+    public double SessionSeconds => StatsWindows.Count * 30;
+}
+
+public class AppSettings
+{
+    public string SteamGridDbKey { get; set; } = "";
+    public string Theme { get; set; } = "System";   // System | Light | Dark
+    public bool ShowAdvanced { get; set; }
+    public List<string> ExtraLibraryFolders { get; set; } = new();
+}

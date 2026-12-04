@@ -2,3 +2,6 @@ dist/
 *.obj
 context/
 runs/
+launcher/bin/
+launcher/obj/
+*.user

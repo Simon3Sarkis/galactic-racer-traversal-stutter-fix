@@ -1,108 +1,101 @@
-# STAR WARS Galactic Racer - Traversal Stutter Fix
+<p align="center"><img src="launcher/Assets/glidepath-256.png" width="128" alt="Glidepath icon"></p>
+
+# Glidepath
 
 **Based on [Ishimura Patch](https://github.com/lukeman3000/ishimura-patch) by lukeman3000.**
-This is a separate fork (its engine is called Glidepath), not Ishimura Patch and not an
-official version of it. See [LICENSE](LICENSE) - Ishimura Patch's license, included
-unchanged as it requires.
+This is a separate fork, not Ishimura Patch and not an official version of it. See
+[LICENSE](LICENSE) - Ishimura Patch's license, included unchanged as it requires.
+Free for non-commercial use.
 
-Unofficial fan-made fix. Not affiliated with or endorsed by Lucasfilm, Disney, Fuse
-Games or Epic Games.
+Unofficial fan-made tool. Not affiliated with or endorsed by any game's publisher,
+developer, or engine maker.
 
-Removes the **traversal stutter** in STAR WARS Galactic Racer (PC, DirectX 12): the
-hitches mid-race when the game streams in a new section of track and creates hundreds
-of small GPU resources in one frame. Since v0.2.0 it also removes most of the
-**shader hitches at scene changes** (race start, new track sections, cutscenes) from
-the second session on.
+Glidepath reduces **stutter in DirectX 12 PC games**:
 
-## Results (RTX 4090, Ryzen 9 9950X3D)
+- **Traversal stutter** - hitches while moving through the world, when the game asks for
+  lots of new graphics memory in one frame.
+- **Shader stutter** - hitches the first time something new appears on screen, while a
+  shader is built.
 
-**Traversal** - from a cold first boot (shader caches cleared), with only this fix
-installed: no traversal hitches while racing. In a 30-second stretch the game created
-about 17,500 GPU resources and no frame went over 17 ms.
+From now on this is the **one place for every game**. The per-game repositories stay up
+for their old downloads but won't get new releases.
 
-**Shaders** (v0.2.0) - second session, against the same route without the preload:
+## Glidepath Manager
 
-| | Without | With |
-|---|---|---|
-| Hitches after loading | 152 | 38 |
-| Hitches of 60 ms or more | 35 | 8 |
-| Worst hitch | 388 ms | 136 ms |
+The download comes with **Glidepath Manager**, a Windows app that does the setup for you:
 
-The first session after installing records the game's shaders and still hitches at
-scene changes it hasn't seen yet. Every session adds what it meets for the first time.
+- finds your games (Steam, Epic, GOG, Xbox and folders you add) and shows them with
+  their cover art;
+- installs, updates and uninstalls Glidepath in each game with one click;
+- shows every setting in plain words, with a **(!)** button that explains what it does,
+  its default, and when a change takes effect;
+- shows what happened in your last session: frame rate, worst frame, each stutter and
+  its likely cause;
+- prepares shaders for every game in one go after a graphics driver update.
 
-Tested on one PC so far. Reports from other hardware are welcome - attach `glidepath.log`.
+Covers come from Steam automatically. A free [SteamGridDB](https://www.steamgriddb.com)
+API key (App settings) is optional and adds community artwork.
 
 ## Install
 
-1. Download the latest release.
-2. Copy `version.dll` and `glidepath.ini` into
-   `STAR WARS Galactic Racer\Griffin\Binaries\Win64\`
-   (the folder with `SWGR-Win64-Shipping.exe`).
-3. Play. `glidepath.log` in the same folder shows what was applied.
+1. Download `Glidepath-<version>.zip` from [Releases](../../releases/latest) and unzip it
+   anywhere (keep the files together).
+2. Run `GlidepathManager.exe`. No .NET install needed.
+3. Click a game, then **Install Glidepath**. Start the game as usual.
 
-**Uninstall:** delete `version.dll`, `glidepath.ini` and `glidepath_pipelines.bin`
-from that folder.
+Uninstalling from the Manager removes only Glidepath's own files. A Glidepath DLL is never
+written over another mod's file of the same name.
 
-If you used other stutter fixes before, remove them first (another `version.dll`, or
-SCSKiller's `d3d12.dll` with its traversal fix on), so two tools don't do the same job.
-SCSKiller can stay installed in record-only mode.
+**Manual install** (without the Manager): copy `winmm.dll` and the game's profile from
+`profiles/` (renamed to `glidepath.ini`) next to the game's `.exe`. For Galactic Racer and
+Stellar Blade, rename `winmm.dll` to `version.dll`.
 
-## Two options (new in 0.4.0)
+## Games with a ready-made profile
 
-The download has two settings files:
+| Game | Engine |
+|---|---|
+| STAR WARS Galactic Racer | Unreal Engine 5 |
+| Silent Hill: Townfall | Unreal Engine 5 |
+| Senua's Saga: Hellblade II | Unreal Engine 5 |
+| Cronos: The New Dawn | Unreal Engine 5 |
+| Lies of P | Unreal Engine 4 |
+| Stellar Blade | Unreal Engine 4 |
+| The First Berserker: Khazan | Unreal Engine 4 |
+| RESIDENT EVIL 4 (Remake) | RE Engine |
 
-- **`glidepath.ini` - Option B (the default): stand-in pipelines.** When the game needs
-  a graphics pipeline that hasn't been built on your PC yet, it gets a stand-in at once
-  and the real one compiles in the background; what it draws appears a few frames late
-  the first time, instead of the frame stalling. This removes most shader hitches even
-  on a first playthrough. Compute pipelines are never stood in for (skipping compute
-  work can leave lasting glitches), so a first playthrough can still show a few short
-  compute-shader hitches - once each, then they are preloaded.
-- **`Option A\glidepath.ini` - Option A: no stand-ins.** If you see anything wrong on
-  screen (objects missing for more than a moment, flicker), copy this one over
-  `glidepath.ini`. Shaders are then recorded in the first session and preloaded from the
-  second, with no pop-in.
+Other DirectX 12 games: use **+** in the Manager and pick the game's `.exe`; it gets a
+general setup. **WILD HEARTS** still uses its own 0.6.0 download for now
+([wild-hearts-stutter-fix](https://github.com/Simon3Sarkis/wild-hearts-stutter-fix)).
 
-Tested with Option B on a cold first boot (every shader cache empty): after the first loading, no frame over 22 ms while racing.
+Games with anti-tamper protection that stops foreign DLLs (for example PRAGMATA) can't use
+it. Don't use mods in online modes that forbid them.
 
 ## How it works
 
-- **GPU memory suballocation** (from Ishimura Patch): the game's small GPU memory
-  requests are carved out of a few large blocks made ahead of time, instead of each
-  one being a slow round trip to Windows and the driver.
-- **Engine settings at every launch**: the game deletes its `Engine.ini` when it exits,
-  so a hand-edited one only lasts one launch. The fix writes its settings into it at
-  every launch, before the engine reads it - so it also works on a first boot.
-  Included: NVIDIA Aftermath crash tracking off (it slows every GPU memory request),
-  smoother level streaming, ray tracing shaders compiled in the background instead of
-  stalling the frame.
-- **Shader preloading** (v0.2.0): every shader pipeline the game builds is recorded
-  in `glidepath_pipelines.bin` (beside the DLL, around 300 MB). At the next launch,
-  once the game has made its own first pipelines, the recorded ones are built on 4
-  background threads, and every pipeline is kept: when the game asks for one that
-  already exists it gets it back at once instead of a new compile. The file holds the
-  game's own compiled shaders, so it is made on your PC by playing and never shared.
-  Holding the pipelines costs about 1-1.5 GB of RAM. If the driver refuses one, the
-  preload stops and the game carries on as without it.
-- Logs every hitch to `glidepath.log`, with what caused it, and saves a report if the
-  GPU crashes.
+- **Graphics memory pooling** (from Ishimura Patch): the game's small GPU memory requests
+  are carved out of a few large blocks made ahead of time, instead of each one being a
+  slow round trip to Windows and the driver. Newer versions also pool zero-filled
+  memory, textures the GPU writes, and screen buffers (render targets), and give memory
+  back when the pools sit unused.
+- **Remembered shaders**: every shader pipeline the game builds is recorded in
+  `glidepath_pipelines.bin` beside the DLL. At the next launch they're built in the
+  background and kept, so the game gets them back at once. The file holds your own
+  compiled shaders: it's made on your PC by playing and never shared.
+- **Stand-in shaders** (optional, experimental): a quick stand-in is used while the real
+  shader is still being built.
+- **Unreal Engine settings** written at every launch (smoother streaming, background
+  shader compiles).
+- Logs every hitch to `glidepath.log` with its likely cause; **F9** switches the memory
+  fix on and off while playing, **F8** marks a stutter in the log.
 
-Nothing in the game's files or code is modified. The fix loads as `version.dll` and
-hooks only Direct3D 12. The game has no anti-cheat; still, it's your call whether to
-use mods in online modes.
-
-## Settings
-
-Everything is in `glidepath.ini` and on by default. **F9** switches the memory fix on
-and off while playing (rising chime = on), **F8** marks a stutter in the log.
-`[Shaders] Async = 0` turns the stand-ins off; `[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
+Nothing in the game's files is modified; the fix loads as a Windows DLL next to the game
+and hooks only Direct3D 12.
 
 ## Building
 
-`build.bat` (Visual Studio or Build Tools 2022, "Desktop development with C++").
-Output: `dist\version.dll` (and the same file as `dist\winmm.dll`, for games that don't
-load `version.dll`).
+- DLL: `build.bat` (Visual Studio or Build Tools 2022, "Desktop development with C++").
+  Output: `dist\winmm.dll` and the same file as `dist\version.dll`.
+- Manager: `launcher\build_launcher.bat` (.NET 10 SDK).
 
 ## Changes from Ishimura Patch
 
@@ -116,8 +109,7 @@ Marked `GLIDEPATH` in the source.
 - Dead Space / Frostbite-only parts left out: engine settings in memory
   (`frostbite.h`), the texture pool cap, the data read throttle, the development
   probe. Reflex is left to the game.
-- Unreal Engine default settings (`glidepath.default.ini`) and this game's profile
-  (`profiles/StarWarsGalacticRacer.ini`).
+- Unreal Engine default settings (`glidepath.default.ini`) and one profile per game in `profiles/`.
 - 0.4.0: stand-in pipelines (`[Shaders] Async`, `pso.cpp`); frame timing that falls back to
   the kernel's present calls when something else takes over DXGI's Present; a controller
   recorder for automated test runs (`input.cpp`, off unless `[Input] Mode` is set); the last

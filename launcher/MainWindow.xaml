@@ -1,0 +1,736 @@
+<Window x:Class="GlidepathManager.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:m="clr-namespace:GlidepathManager.Models"
+        Title="Glidepath" Height="860" Width="1280" MinHeight="520" MinWidth="560"
+        WindowStartupLocation="CenterScreen" UseLayoutRounding="True" Icon="/Assets/glidepath.ico"
+        SizeChanged="Window_SizeChanged">
+
+    <Window.Resources>
+        <!-- One setting: label + (!) on the left, its control on the right -->
+        <DataTemplate x:Key="SettingRowTemplate" DataType="{x:Type m:SettingRow}">
+            <Grid Margin="0,10,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MinWidth="140"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Vertical" VerticalAlignment="Center" Margin="0,0,16,0">
+                    <WrapPanel VerticalAlignment="Center">
+                        <Ellipse Width="6" Height="6" Margin="0,0,6,0" VerticalAlignment="Center" ToolTip="Changed, not saved yet"
+                                 Fill="{DynamicResource AccentFillColorDefaultBrush}"
+                                 Visibility="{Binding IsDirty, Converter={StaticResource BoolToVis}}"/>
+                        <TextBlock Text="{Binding Label}" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
+                        <Border Style="{StaticResource Pill}" Margin="8,0,0,0" Padding="6,1"
+                                Background="{DynamicResource SystemFillColorCautionBackgroundBrush}"
+                                Visibility="{Binding Experimental, Converter={StaticResource BoolToVis}}"
+                                ToolTip="Still being tested. It may not work in every game.">
+                            <TextBlock Text="Experimental" FontSize="11" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                        </Border>
+                        <Button Style="{StaticResource InfoButton}" Click="Info_Click" Tag="{Binding}">
+                            <Button.ToolTip>
+                                <ToolTip MaxWidth="380" Placement="Right">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Label}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                        <TextBlock Text="{Binding Info}" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding InfoFooter}" TextWrapping="Wrap" Margin="0,8,0,0" Opacity="0.7" FontSize="11"/>
+                                    </StackPanel>
+                                </ToolTip>
+                            </Button.ToolTip>
+                        </Button>
+                    </WrapPanel>
+                    <TextBlock Text="{Binding NumberError}" Style="{StaticResource CaptionText}" Margin="0,4,0,0"
+                               Foreground="{DynamicResource SystemFillColorCriticalBrush}">
+                        <TextBlock.Visibility>
+                            <Binding Path="IsValid" Converter="{StaticResource InverseBoolToVis}"/>
+                        </TextBlock.Visibility>
+                    </TextBlock>
+                </StackPanel>
+
+                <Grid Grid.Column="1" VerticalAlignment="Center">
+                    <CheckBox Style="{StaticResource ToggleSwitch}" IsChecked="{Binding IsOn, Mode=TwoWay}"
+                              AutomationProperties.Name="{Binding Label}"
+                              Visibility="{Binding IsToggle, Converter={StaticResource BoolToVis}}"/>
+                    <ComboBox MinWidth="170" ItemsSource="{Binding Options}" DisplayMemberPath="Label"
+                              SelectedItem="{Binding SelectedOption, Mode=TwoWay}"
+                              AutomationProperties.Name="{Binding Label}"
+                              Visibility="{Binding IsChoice, Converter={StaticResource BoolToVis}}"/>
+                    <StackPanel Orientation="Horizontal" Visibility="{Binding IsNumber, Converter={StaticResource BoolToVis}}">
+                        <TextBox Width="96" TextAlignment="Right" Text="{Binding Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 AutomationProperties.Name="{Binding Label}"/>
+                        <TextBlock Text="{Binding Unit}" Style="{StaticResource CaptionText}" VerticalAlignment="Center"
+                                   Margin="8,0,0,0" MaxWidth="120" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <TextBox Width="200" Text="{Binding Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                             AutomationProperties.Name="{Binding Label}"
+                             Visibility="{Binding IsText, Converter={StaticResource BoolToVis}}"/>
+                </Grid>
+            </Grid>
+        </DataTemplate>
+
+        <!-- A group of settings in a card -->
+        <DataTemplate x:Key="SettingGroupTemplate" DataType="{x:Type m:SettingGroupView}">
+            <Border Style="{StaticResource Card}" Margin="0,0,0,16" Padding="20,16">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                        <TextBlock Text="{Binding Glyph}" Style="{StaticResource IconText}" FontSize="18" Margin="0,0,10,0"
+                                   Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"/>
+                        <TextBlock Text="{Binding Title}" Style="{StaticResource SectionText}" FontSize="16" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding Summary}" Style="{StaticResource CaptionText}" Margin="28,2,0,6"/>
+                    <ItemsControl ItemsSource="{Binding Rows}" ItemTemplate="{StaticResource SettingRowTemplate}" Focusable="False">
+                        <ItemsControl.ItemContainerStyle>
+                            <Style TargetType="ContentPresenter">
+                                <Setter Property="Margin" Value="0"/>
+                            </Style>
+                        </ItemsControl.ItemContainerStyle>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+
+        <!-- A big number with a label and (!) -->
+        <Style x:Key="StatLabel" TargetType="TextBlock" BasedOn="{StaticResource CaptionText}">
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- ===================== TOP BAR ===================== -->
+        <Grid Grid.Row="0" Margin="16,10,16,6">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="BtnBack" Style="{StaticResource IconButton}" Click="Back_Click" Visibility="Collapsed"
+                        ToolTip="Back to library" AutomationProperties.Name="Back" Margin="0,0,6,0">
+                    <TextBlock Text="&#xE72B;" Style="{StaticResource IconText}"/>
+                </Button>
+                <Image Source="/Assets/glidepath-256.png" Width="28" Height="28" Margin="0,0,10,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                <TextBlock x:Name="Wordmark" Text="Glidepath" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" Margin="0,0,20,0"/>
+            </StackPanel>
+
+            <StackPanel x:Name="NavTabs" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <RadioButton x:Name="NavLibrary" Style="{StaticResource NavTab}" GroupName="nav" IsChecked="True" Checked="NavLibrary_Checked">
+                    <TextBlock Text="Library"/>
+                </RadioButton>
+                <RadioButton x:Name="NavShaders" Style="{StaticResource NavTab}" GroupName="nav" Checked="NavShaders_Checked">
+                    <TextBlock Text="Shader cache"/>
+                </RadioButton>
+            </StackPanel>
+
+            <Grid x:Name="SearchBox" Grid.Column="2" Margin="16,0" HorizontalAlignment="Right" Width="280">
+                <TextBox x:Name="TxtSearch" VerticalContentAlignment="Center" Padding="32,6,10,6"
+                         TextChanged="TxtSearch_TextChanged" AutomationProperties.Name="Search games"/>
+                <TextBlock Text="&#xE721;" Style="{StaticResource IconText}" FontSize="13" Margin="11,0,0,0" HorizontalAlignment="Left"
+                           IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                <TextBlock x:Name="SearchHint" Text="Search games" Margin="33,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                           Foreground="{DynamicResource TextFillColorTertiaryBrush}" FontSize="14"/>
+            </Grid>
+
+            <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Style="{StaticResource IconButton}" Click="AddGame_Click" ToolTip="Add a game that wasn't found" AutomationProperties.Name="Add a game">
+                    <TextBlock Text="&#xE710;" Style="{StaticResource IconText}"/>
+                </Button>
+                <Button Style="{StaticResource IconButton}" Click="Rescan_Click" ToolTip="Look for games again" AutomationProperties.Name="Look for games again">
+                    <TextBlock Text="&#xE72C;" Style="{StaticResource IconText}"/>
+                </Button>
+                <Button Style="{StaticResource IconButton}" Click="AppSettings_Click" ToolTip="App settings (theme, cover art)" AutomationProperties.Name="App settings">
+                    <TextBlock Text="&#xE713;" Style="{StaticResource IconText}"/>
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- ===================== LIBRARY ===================== -->
+        <Grid x:Name="LibraryPage" Grid.Row="1">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="28,12,4,24">
+                    <Grid Margin="0,0,16,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Text="Your games" Style="{StaticResource TitleText}"/>
+                            <TextBlock x:Name="TxtLibrarySub" Style="{StaticResource CaptionText}" Margin="0,4,0,0" Text="Looking for games…"/>
+                        </StackPanel>
+                        <Button x:Name="BtnUpdateAll" Grid.Column="1" VerticalAlignment="Bottom" Click="UpdateAll_Click" Visibility="Collapsed"
+                                Style="{DynamicResource AccentButtonStyle}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE896;" Style="{StaticResource IconText}" FontSize="14" Margin="0,0,8,0" Foreground="{DynamicResource TextOnAccentFillColorPrimaryBrush}"/>
+                                <TextBlock x:Name="TxtUpdateAll" Text="Update all"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="TxtHardware" Style="{StaticResource CaptionText}" Margin="0,0,16,20" Opacity="0.85"/>
+
+                    <ItemsControl x:Name="GameGrid" Focusable="False" SizeChanged="GameGrid_SizeChanged">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel Orientation="Horizontal"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate DataType="{x:Type m:GameEntry}">
+                                <Button Style="{StaticResource CoverCard}" Click="GameCard_Click" Tag="{Binding}"
+                                        Width="{Binding DataContext.CardWidth, RelativeSource={RelativeSource AncestorType=Window}}"
+                                        AutomationProperties.Name="{Binding Name}">
+                                    <Button.ContextMenu>
+                                        <ContextMenu>
+                                            <MenuItem Header="Open" Click="CardMenuOpen_Click" Tag="{Binding}"/>
+                                            <MenuItem Header="Open game folder" Click="CardMenuFolder_Click" Tag="{Binding}"/>
+                                            <Separator/>
+                                            <MenuItem Header="Choose cover picture…" Click="CardMenuCover_Click" Tag="{Binding}"/>
+                                            <MenuItem Header="Download cover again" Click="CardMenuRefreshCover_Click" Tag="{Binding}"/>
+                                        </ContextMenu>
+                                    </Button.ContextMenu>
+                                    <StackPanel>
+                                        <Grid>
+                                            <!-- 2:3 cover -->
+                                            <Border CornerRadius="8" Background="{DynamicResource CardBackgroundFillColorSecondaryBrush}"
+                                                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                                    Height="{Binding DataContext.CoverHeight, RelativeSource={RelativeSource AncestorType=Window}}">
+                                                <Grid>
+                                                    <TextBlock Text="{Binding Initials}" FontSize="40" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                               Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
+                                                    <ProgressBar IsIndeterminate="True" VerticalAlignment="Bottom" Margin="16,0,16,16" Height="3"
+                                                                 Visibility="{Binding CoverLoading, Converter={StaticResource BoolToVis}}"/>
+                                                </Grid>
+                                            </Border>
+                                            <Border CornerRadius="8" Visibility="{Binding HasCover, Converter={StaticResource BoolToVis}}"
+                                                    Height="{Binding DataContext.CoverHeight, RelativeSource={RelativeSource AncestorType=Window}}">
+                                                <Border.Background>
+                                                    <ImageBrush ImageSource="{Binding Cover}" Stretch="UniformToFill"/>
+                                                </Border.Background>
+                                            </Border>
+                                            <!-- status on the cover -->
+                                            <Border CornerRadius="10" Padding="8,3" Margin="8" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="Background" Value="#CC1F1F1F"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Install}" Value="UpToDate">
+                                                                <Setter Property="Background" Value="#E60F7B3F"/>
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding Install}" Value="UpdateAvailable">
+                                                                <Setter Property="Background" Value="#E6B45309"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <TextBlock Text="{Binding StatusText}" FontSize="11" FontWeight="SemiBold" Foreground="White"/>
+                                            </Border>
+                                        </Grid>
+                                        <TextBlock Text="{Binding Name}" Margin="2,8,2,0" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap"
+                                                   MaxHeight="36" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                        <TextBlock Text="{Binding EngineText}" Margin="2,2,2,0" Style="{StaticResource CaptionText}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <Border x:Name="EmptyLibrary" Style="{StaticResource Card}" Visibility="Collapsed" Margin="0,0,16,0" Padding="24" HorizontalAlignment="Left" MaxWidth="560">
+                        <StackPanel>
+                            <TextBlock x:Name="TxtEmptyTitle" Text="No supported games found" Style="{StaticResource SubtitleText}"/>
+                            <TextBlock x:Name="TxtEmptyBody" Style="{StaticResource BodyText}" Margin="0,8,0,16" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Text="Glidepath looks in your Steam libraries and in Games, Epic Games, GOG Games and XboxGames folders on every drive. If a game is somewhere else, add it yourself."/>
+                            <Button Content="Add a game…" Click="AddGame_Click" HorizontalAlignment="Left" Style="{DynamicResource AccentButtonStyle}"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- ===================== GAME PAGE ===================== -->
+        <Grid x:Name="GamePage" Grid.Row="1" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <ScrollViewer x:Name="GameScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                    <!-- Banner -->
+                    <Grid x:Name="Hero" Height="300" Margin="16,0,16,0" ClipToBounds="True">
+                        <Border CornerRadius="10" Background="{DynamicResource CardBackgroundFillColorSecondaryBrush}"/>
+                        <Border x:Name="HeroArt" CornerRadius="10">
+                            <Border.Background>
+                                <ImageBrush x:Name="HeroBrush" Stretch="UniformToFill" AlignmentY="Top"/>
+                            </Border.Background>
+                        </Border>
+                        <Border CornerRadius="10">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                    <GradientStop Color="#00000000" Offset="0"/>
+                                    <GradientStop Color="#33000000" Offset="0.35"/>
+                                    <GradientStop Color="#D9000000" Offset="1"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                        <!-- extra shade behind the title, for light banners -->
+                        <Border CornerRadius="10">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                    <GradientStop Color="#99000000" Offset="0"/>
+                                    <GradientStop Color="#40000000" Offset="0.55"/>
+                                    <GradientStop Color="#00000000" Offset="0.9"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                        <Grid Margin="24,0,24,22" VerticalAlignment="Bottom">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition x:Name="HeroCoverCol" Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="HeroCover" Width="124" Height="186" CornerRadius="8" Margin="0,0,22,0" VerticalAlignment="Bottom"
+                                    BorderBrush="#40FFFFFF" BorderThickness="1" Background="#40000000">
+                                <Grid>
+                                    <TextBlock x:Name="HeroInitials" FontSize="34" FontWeight="SemiBold" Foreground="#B3FFFFFF"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Border CornerRadius="7">
+                                        <Border.Background>
+                                            <ImageBrush x:Name="HeroCoverBrush" Stretch="UniformToFill"/>
+                                        </Border.Background>
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Bottom">
+                                <TextBlock x:Name="TxtGameTitle" FontSize="30" FontWeight="SemiBold" Foreground="White" TextWrapping="Wrap"
+                                           Effect="{StaticResource TextShadow}"/>
+                                <TextBlock x:Name="TxtGameSub" FontSize="13" Foreground="#E6FFFFFF" Margin="0,4,0,14" TextWrapping="Wrap"
+                                           Effect="{StaticResource TextShadow}"/>
+                                <WrapPanel>
+                                    <Button x:Name="BtnInstall" Click="Install_Click" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,8" MinWidth="150">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock x:Name="IcoInstall" Text="&#xE896;" Style="{StaticResource IconText}" FontSize="14" Margin="0,0,8,0"
+                                                       Foreground="{DynamicResource TextOnAccentFillColorPrimaryBrush}"/>
+                                            <TextBlock x:Name="TxtInstall" Text="Install Glidepath"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button x:Name="BtnPlay" Click="Play_Click" Margin="0,0,8,8" MinWidth="96" ToolTip="Start the game">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE768;" Style="{StaticResource IconText}" FontSize="14" Margin="0,0,8,0"/>
+                                            <TextBlock Text="Play"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Click="OpenFolder_Click" Margin="0,0,8,8" ToolTip="Open the game's folder in File Explorer">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE838;" Style="{StaticResource IconText}" FontSize="14" Margin="0,0,8,0"/>
+                                            <TextBlock Text="Folder"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button x:Name="BtnMore" Click="More_Click" Margin="0,0,8,8" ToolTip="More actions" AutomationProperties.Name="More actions">
+                                        <TextBlock Text="&#xE712;" Style="{StaticResource IconText}" FontSize="14"/>
+                                        <Button.ContextMenu>
+                                            <ContextMenu x:Name="MoreMenu">
+                                                <MenuItem Header="Choose cover picture…" Click="ChooseCover_Click"/>
+                                                <MenuItem Header="Download cover art again" Click="RefreshCover_Click"/>
+                                                <Separator/>
+                                                <MenuItem Header="Open glidepath.ini in Notepad" Click="OpenIni_Click"/>
+                                                <MenuItem Header="Open glidepath.log" Click="OpenLog_Click"/>
+                                                <Separator/>
+                                                <MenuItem x:Name="MenuUninstall" Header="Uninstall Glidepath…" Click="Uninstall_Click"/>
+                                                <MenuItem x:Name="MenuRemoveGame" Header="Remove from library" Click="RemoveGame_Click"/>
+                                            </ContextMenu>
+                                        </Button.ContextMenu>
+                                    </Button>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Grid>
+                    </Grid>
+
+                    <StackPanel x:Name="GameBody" Margin="28,20,28,24">
+                        <!-- Warnings -->
+                        <ItemsControl x:Name="ConflictList" Focusable="False">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border CornerRadius="8" Padding="14,10" Margin="0,0,0,10" BorderThickness="1"
+                                            Background="{DynamicResource SystemFillColorCautionBackgroundBrush}"
+                                            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="&#xE7BA;" Style="{StaticResource IconText}" Margin="0,0,12,0" VerticalAlignment="Top"
+                                                       Foreground="{DynamicResource SystemFillColorCautionBrush}"/>
+                                            <TextBlock Grid.Column="1" Text="{Binding}" Style="{StaticResource BodyText}"/>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <TabControl x:Name="GameTabs" Background="Transparent" BorderThickness="0" Padding="0" Margin="0,4,0,0">
+                            <!-- ======== SETTINGS ======== -->
+                            <TabItem Header="Settings">
+                                <StackPanel Margin="0,16,0,0">
+                                    <Border Style="{StaticResource Card}" Margin="0,0,0,16" Padding="20,14">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <WrapPanel VerticalAlignment="Center">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,12,4">
+                                                    <TextBlock Text="Setup" Style="{StaticResource SectionText}" VerticalAlignment="Center"/>
+                                                    <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                            Tag="Setup|A ready-made set of settings for this game, tested on it. 'Use this setup' replaces this game's glidepath.ini with it, so any changes you made are lost.|Recommended is the safest choice."
+                                                            ToolTip="A ready-made set of settings for this game. 'Use this setup' replaces your current settings with it."/>
+                                                </StackPanel>
+                                                <ComboBox x:Name="CmbSetup" MinWidth="240" Margin="0,4,8,4" DisplayMemberPath="Label" AutomationProperties.Name="Setup"/>
+                                                <Button x:Name="BtnUseSetup" Content="Use this setup" Click="UseSetup_Click" Margin="0,4,0,4"/>
+                                            </WrapPanel>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,4,0,4">
+                                                <TextBlock Text="Advanced" Style="{StaticResource BodyText}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                <Button Style="{StaticResource InfoButton}" Click="Info_Click" Margin="0,0,12,0"
+                                                        Tag="Advanced settings|Shows settings for fine-tuning and testing: block sizes, thread counts and options that can cause glitches in some games.|The defaults are right for almost everyone."
+                                                        ToolTip="Shows fine-tuning and testing options. The defaults are right for almost everyone."/>
+                                                <CheckBox x:Name="ChkAdvanced" Style="{StaticResource ToggleSwitch}" Checked="Advanced_Changed" Unchecked="Advanced_Changed"
+                                                          AutomationProperties.Name="Show advanced settings"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+
+                                    <Border x:Name="NotInstalledNote" Style="{StaticResource Card}" Margin="0,0,0,16"
+                                            Background="{DynamicResource SystemFillColorAttentionBackgroundBrush}">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="&#xE946;" Style="{StaticResource IconText}" Margin="0,0,12,0" VerticalAlignment="Top"
+                                                       Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"/>
+                                            <TextBlock Grid.Column="1" Style="{StaticResource BodyText}"
+                                                       Text="Glidepath isn't installed in this game yet. These are the settings it will start with; you can change them now or after installing."/>
+                                        </Grid>
+                                    </Border>
+
+                                    <Grid x:Name="SettingsColumns">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition x:Name="SettingsCol0" Width="*"/>
+                                            <ColumnDefinition x:Name="SettingsGap" Width="16"/>
+                                            <ColumnDefinition x:Name="SettingsCol1" Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
+                                        <ItemsControl x:Name="SettingsLeft" Focusable="False" ItemTemplate="{StaticResource SettingGroupTemplate}"/>
+                                        <ItemsControl x:Name="SettingsRight" Grid.Column="2" Focusable="False" ItemTemplate="{StaticResource SettingGroupTemplate}"/>
+                                    </Grid>
+                                </StackPanel>
+                            </TabItem>
+
+                            <!-- ======== LAST SESSION ======== -->
+                            <TabItem Header="Last session">
+                                <StackPanel Margin="0,16,0,0">
+                                    <Grid Margin="0,0,0,12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="TxtSessionWhen" Style="{StaticResource CaptionText}" VerticalAlignment="Center"/>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                            <Button Click="RefreshLog_Click" Margin="0,0,8,0">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="&#xE72C;" Style="{StaticResource IconText}" FontSize="13" Margin="0,0,8,0"/>
+                                                    <TextBlock Text="Refresh"/>
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Content="Open full log" Click="OpenLog_Click"/>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <Border x:Name="NoSession" Style="{StaticResource Card}" Padding="24">
+                                        <StackPanel>
+                                            <TextBlock Text="Nothing to show yet" Style="{StaticResource SubtitleText}"/>
+                                            <TextBlock Style="{StaticResource BodyText}" Margin="0,8,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                       Text="Play the game with Glidepath installed. When you close it, this page shows how smooth it ran and what caused any stutter."/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <StackPanel x:Name="SessionPanel">
+                                        <UniformGrid x:Name="StatGrid" Columns="4" Margin="-6,0,-6,10">
+                                            <Border Style="{StaticResource Card}" Margin="6">
+                                                <StackPanel>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="Average frame rate" Style="{StaticResource StatLabel}"/>
+                                                        <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                                Tag="Average frame rate|Frames per second over the whole session, with the average time per frame. Loading screens are included.|"
+                                                                ToolTip="Frames per second over the whole session, loading screens included."/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="KpiFps" FontSize="26" FontWeight="SemiBold" Margin="0,6,0,0" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                                    <TextBlock x:Name="KpiFpsSub" Style="{StaticResource CaptionText}"/>
+                                                </StackPanel>
+                                            </Border>
+                                            <Border Style="{StaticResource Card}" Margin="6">
+                                                <StackPanel>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="Worst frame" Style="{StaticResource StatLabel}"/>
+                                                        <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                                Tag="Worst frame|The single longest frame of the session. Loading screens often have the longest frame, so check 'When it stuttered' below to see where it happened.|Under 33 ms is hard to notice; over 100 ms is a clear hitch."
+                                                                ToolTip="The single longest frame. Under 33 ms is hard to notice."/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="KpiWorst" FontSize="26" FontWeight="SemiBold" Margin="0,6,0,0" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                                    <TextBlock x:Name="KpiWorstSub" Style="{StaticResource CaptionText}"/>
+                                                </StackPanel>
+                                            </Border>
+                                            <Border Style="{StaticResource Card}" Margin="6">
+                                                <StackPanel>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="Stutters" Style="{StaticResource StatLabel}"/>
+                                                        <Button x:Name="InfoStutters" Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                                Tag="Stutters|Frames that took longer than the 'Count as a stutter above' setting (20 ms by default).|"
+                                                                ToolTip="Frames longer than the stutter limit in Logging and troubleshooting."/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="KpiHitches" FontSize="26" FontWeight="SemiBold" Margin="0,6,0,0" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                                    <TextBlock x:Name="KpiHitchesSub" Style="{StaticResource CaptionText}"/>
+                                                </StackPanel>
+                                            </Border>
+                                            <Border Style="{StaticResource Card}" Margin="6">
+                                                <StackPanel>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="Shaders ready in time" Style="{StaticResource StatLabel}"/>
+                                                        <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                                Tag="Shaders ready in time|Of all the shaders the game asked for, how many Glidepath had ready instantly. The rest were built by the graphics driver on the spot, which can stutter.|Expect a low number on the very first session; it rises once shaders are remembered."
+                                                                ToolTip="How many shaders were ready the moment the game asked for them."/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="KpiShaders" FontSize="26" FontWeight="SemiBold" Margin="0,6,0,0" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                                    <TextBlock x:Name="KpiShadersSub" Style="{StaticResource CaptionText}"/>
+                                                </StackPanel>
+                                            </Border>
+                                        </UniformGrid>
+
+                                        <Border Style="{StaticResource Card}" Margin="0,0,0,16" Padding="0">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal" Margin="16,14,16,8">
+                                                    <TextBlock Text="When it stuttered" Style="{StaticResource SectionText}"/>
+                                                    <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                            Tag="When it stuttered|The longest frames of the session, longest first, with the time since the game started and the most likely cause.|'Graphics memory requests' is what the traversal fix targets. 'Shader building' is what the shader fix targets."
+                                                            ToolTip="The longest frames, with when they happened and the most likely cause."/>
+                                                </StackPanel>
+                                                <DataGrid x:Name="GridHitches" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                                                          GridLinesVisibility="None" BorderThickness="0" MaxHeight="360" CanUserResizeRows="False"
+                                                          Background="Transparent" RowBackground="Transparent" Margin="8,0,8,8">
+                                                    <DataGrid.Columns>
+                                                        <DataGridTextColumn Header="Time in game" Binding="{Binding When}" Width="110"/>
+                                                        <DataGridTextColumn Header="Frame took" Binding="{Binding FrameMs, StringFormat={}{0:F0} ms}" Width="100"/>
+                                                        <DataGridTextColumn Header="Likely cause" Binding="{Binding Cause}" Width="*" MinWidth="170"/>
+                                                        <DataGridTextColumn Header="Memory requests" Binding="{Binding Creates}" Width="Auto" MinWidth="140"/>
+                                                        <DataGridTextColumn Header="Shaders built" Binding="{Binding Pipelines}" Width="Auto" MinWidth="110"/>
+                                                    </DataGrid.Columns>
+                                                </DataGrid>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <Border Style="{StaticResource Card}" Padding="0">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal" Margin="16,14,16,8">
+                                                    <TextBlock Text="Every 30 seconds" Style="{StaticResource SectionText}"/>
+                                                    <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                            Tag="Every 30 seconds|The session in 30-second slices: frame rate, longest frame, number of stutters and video memory in use. Useful to see whether stutter comes in one place or all the time.|"
+                                                            ToolTip="The session in 30-second slices."/>
+                                                </StackPanel>
+                                                <DataGrid x:Name="GridStats" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                                                          GridLinesVisibility="None" BorderThickness="0" MaxHeight="360" CanUserResizeRows="False"
+                                                          Background="Transparent" RowBackground="Transparent" Margin="8,0,8,8">
+                                                    <DataGrid.Columns>
+                                                        <DataGridTextColumn Header="Time in game" Binding="{Binding Period}" Width="130"/>
+                                                        <DataGridTextColumn Header="Average FPS" Binding="{Binding Fps, StringFormat={}{0:F0}}" Width="110"/>
+                                                        <DataGridTextColumn Header="Worst frame" Binding="{Binding WorstMs, StringFormat={}{0:F0} ms}" Width="110"/>
+                                                        <DataGridTextColumn Header="Stutters" Binding="{Binding Hitches}" Width="90"/>
+                                                        <DataGridTextColumn Header="Video memory" Binding="{Binding VramText}" Width="*" MinWidth="130"/>
+                                                    </DataGrid.Columns>
+                                                </DataGrid>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </StackPanel>
+                            </TabItem>
+
+                            <!-- ======== SHADERS ======== -->
+                            <TabItem Header="Shaders">
+                                <StackPanel Margin="0,16,0,0">
+                                    <UniformGrid x:Name="ShaderStatGrid" Columns="3" Margin="-6,0,-6,10">
+                                        <Border Style="{StaticResource Card}" Margin="6">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="Remembered shaders" Style="{StaticResource StatLabel}"/>
+                                                    <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                            Tag="Remembered shaders|The shaders Glidepath recorded while you played (glidepath_pipelines.bin, next to the game). It holds the game's own shaders, so it stays on your PC.|It grows as you see more of the game."
+                                                            ToolTip="The shaders recorded while you played. It grows as you see more of the game."/>
+                                                </StackPanel>
+                                                <TextBlock x:Name="TxtPipeSize" FontSize="22" FontWeight="SemiBold" Margin="0,6,0,0" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource Card}" Margin="6">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="Graphics driver cache" Style="{StaticResource StatLabel}"/>
+                                                    <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                            Tag="Graphics driver cache|Your graphics driver keeps its own copy of every shader it has built. It is emptied when the driver is updated, which brings stutter back for one session.|'Prepare shaders now' refills it without starting the game."
+                                                            ToolTip="The graphics driver's own shader copy. A driver update empties it."/>
+                                                </StackPanel>
+                                                <TextBlock x:Name="TxtCacheState" FontSize="22" FontWeight="SemiBold" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                                <TextBlock x:Name="TxtCacheDetail" Style="{StaticResource CaptionText}" Margin="0,4,0,0"/>
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource Card}" Margin="6">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="Recipe file" Style="{StaticResource StatLabel}"/>
+                                                    <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                            Tag="Recipe file|A list of the shaders a game is known to use (no shader code). With it, 'Build shaders before the game needs them' can make even a first play session smooth.|Only some games have one, and only for the game version it was made with."
+                                                            ToolTip="A list of the game's shaders that lets Glidepath build them early, even on a first play session."/>
+                                                </StackPanel>
+                                                <TextBlock x:Name="TxtRecipe" FontSize="16" FontWeight="SemiBold" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </UniformGrid>
+
+                                    <Border Style="{StaticResource Card}" Padding="20,16">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="Prepare shaders now" Style="{StaticResource SectionText}" FontSize="16"/>
+                                                <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                        Tag="Prepare shaders now|Builds the remembered shaders into your graphics driver's cache without starting the game, so your next session starts smooth.|Do this after a graphics driver update. It takes a few minutes and uses all CPU cores."
+                                                        ToolTip="Builds the remembered shaders into the driver's cache without starting the game."/>
+                                            </StackPanel>
+                                            <TextBlock Style="{StaticResource CaptionText}" Margin="0,4,0,14"
+                                                       Text="Do this after a graphics driver update, so your next session doesn't stutter while shaders are rebuilt."/>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Button x:Name="BtnPrepare" Content="Prepare shaders now" Click="Prepare_Click" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,0"/>
+                                                <Button x:Name="BtnCancelPrepare" Grid.Column="1" Content="Cancel" Click="CancelPrepare_Click" Visibility="Collapsed" Margin="0,0,12,0"/>
+                                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                    <ProgressBar x:Name="ProgPrepare" Height="4" Minimum="0" Maximum="100" Visibility="Collapsed"/>
+                                                    <TextBlock x:Name="TxtPrepare" Style="{StaticResource CaptionText}" Margin="0,4,0,0"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </TabItem>
+
+                            <!-- ======== ABOUT THIS GAME ======== -->
+                            <TabItem Header="Details">
+                                <Border Style="{StaticResource Card}" Margin="0,16,0,0" Padding="20,16">
+                                    <Grid x:Name="DetailsGrid">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" MinWidth="150"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                    </Grid>
+                                </Border>
+                            </TabItem>
+                        </TabControl>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- Save bar: only while there are unsaved changes -->
+            <Border x:Name="SaveBar" Grid.Row="1" Visibility="Collapsed" Padding="28,12" BorderThickness="0,1,0,0"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                        <TextBlock x:Name="TxtSaveBar" Text="You have unsaved changes" Style="{StaticResource SectionText}"/>
+                        <TextBlock x:Name="TxtSaveBarSub" Style="{StaticResource CaptionText}" Text="Most changes apply the next time you start the game."/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Content="Discard" Click="Discard_Click" Margin="0,0,8,0" MinWidth="90"/>
+                        <Button x:Name="BtnSave" Content="Save" Click="Save_Click" Style="{DynamicResource AccentButtonStyle}" MinWidth="90"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- ===================== SHADER CACHE (ALL GAMES) ===================== -->
+        <Grid x:Name="ShadersPage" Grid.Row="1" Visibility="Collapsed">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="28,12,28,24">
+                    <TextBlock Text="Shader cache" Style="{StaticResource TitleText}"/>
+                    <TextBlock Style="{StaticResource BodyText}" Margin="0,6,0,18" Foreground="{DynamicResource TextFillColorSecondaryBrush}" MaxWidth="760" HorizontalAlignment="Left"
+                               Text="After a graphics driver update, every game rebuilds its shaders and stutters for a while. Prepare them here in one go, without starting the games. Only games you've played with Glidepath have shaders to prepare."/>
+                    <Border Style="{StaticResource Card}" Padding="0">
+                        <StackPanel>
+                            <WrapPanel Margin="16,14,16,10">
+                                <Button x:Name="BtnPrepareSelected" Click="PrepareSelected_Click" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,4">
+                                    <TextBlock x:Name="TxtPrepareSelected" Text="Prepare selected"/>
+                                </Button>
+                                <Button Content="Select the ones that need it" Click="SelectNeeded_Click" Margin="0,0,8,4"/>
+                                <Button x:Name="BtnCancelBatch" Content="Cancel" Click="CancelPrepare_Click" Visibility="Collapsed" Margin="0,0,8,4"/>
+                            </WrapPanel>
+                            <DataGrid x:Name="GridBatch" AutoGenerateColumns="False" HeadersVisibility="Column" GridLinesVisibility="None"
+                                      BorderThickness="0" Background="Transparent" RowBackground="Transparent" CanUserAddRows="False"
+                                      CanUserResizeRows="False" Margin="8,0,8,8">
+                                <DataGrid.Columns>
+                                    <DataGridCheckBoxColumn Header="" Binding="{Binding SelectedForBatch, UpdateSourceTrigger=PropertyChanged}" Width="44"/>
+                                    <DataGridTextColumn Header="Game" Binding="{Binding Name}" IsReadOnly="True" Width="2*" MinWidth="160"/>
+                                    <DataGridTextColumn Header="Remembered" Binding="{Binding PipelinesSizeText}" IsReadOnly="True" Width="110"/>
+                                    <DataGridTextColumn Header="Status" Binding="{Binding ShaderText}" IsReadOnly="True" Width="*" MinWidth="150"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                            <TextBlock x:Name="TxtBatchEmpty" Style="{StaticResource CaptionText}" Margin="16,0,16,16" Visibility="Collapsed"
+                                       Text="No game has remembered shaders yet. Play a game with Glidepath installed first."/>
+                        </StackPanel>
+                    </Border>
+                    <StackPanel Margin="0,14,0,0">
+                        <ProgressBar x:Name="ProgBatch" Height="4" Minimum="0" Maximum="100" Visibility="Collapsed"/>
+                        <TextBlock x:Name="TxtBatch" Style="{StaticResource CaptionText}" Margin="0,6,0,0"/>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Notification (bottom-right) -->
+        <Border x:Name="Toast" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,24"
+                Style="{StaticResource Card}" Padding="16,12" Visibility="Collapsed" MaxWidth="440"
+                Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="24" ShadowDepth="4" Opacity="0.3"/>
+            </Border.Effect>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="ToastIcon" Text="&#xE73E;" Style="{StaticResource IconText}" Margin="0,0,12,0" VerticalAlignment="Top"
+                           Foreground="{DynamicResource SystemFillColorSuccessBrush}"/>
+                <TextBlock x:Name="ToastText" Grid.Column="1" Style="{StaticResource BodyText}"/>
+            </Grid>
+        </Border>
+
+        <!-- Pinned explanation for a (!) button -->
+        <Popup x:Name="InfoPopup" StaysOpen="False" AllowsTransparency="True" Placement="Bottom" PopupAnimation="Fade">
+            <Border Style="{StaticResource Card}" MaxWidth="400" Padding="16,14" Margin="8"
+                    Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="20" ShadowDepth="3" Opacity="0.28"/>
+                </Border.Effect>
+                <StackPanel>
+                    <TextBlock x:Name="InfoTitle" Style="{StaticResource SectionText}" Margin="0,0,0,6"/>
+                    <TextBlock x:Name="InfoBody" Style="{StaticResource BodyText}"/>
+                    <TextBlock x:Name="InfoFooter" Style="{StaticResource CaptionText}" Margin="0,10,0,0"/>
+                </StackPanel>
+            </Border>
+        </Popup>
+    </Grid>
+</Window>

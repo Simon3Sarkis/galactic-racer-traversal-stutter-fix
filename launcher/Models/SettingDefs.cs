@@ -1,0 +1,236 @@
+namespace GlidepathManager.Models;
+
+public enum SettingKind { Toggle, Choice, Number, Text }
+
+public record SettingOption(string Value, string Label);
+
+/// <summary>
+/// One glidepath.ini setting as the app shows it: a plain label, a one-line hint, and the
+/// longer explanation behind the (!) button. Section/key/default match what the DLL reads
+/// (glidepath.cpp ReadKeys / pso.cpp), so a missing key shows the value the DLL would use.
+/// </summary>
+public record SettingDef(
+    string Group,
+    string Section,
+    string Key,
+    string Label,
+    string Info,
+    SettingKind Kind,
+    string Default,
+    bool Advanced = false,
+    bool Experimental = false,
+    bool LiveReload = false,
+    SettingOption[]? Options = null,
+    int Min = 0,
+    int Max = int.MaxValue,
+    string Unit = "");
+
+public record SettingGroup(string Id, string Title, string Glyph, string Summary);
+
+public static class SettingCatalog
+{
+    public const string GMemory = "memory";
+    public const string GShaders = "shaders";
+    public const string GPerf = "perf";
+    public const string GTrouble = "trouble";
+
+    public static readonly SettingGroup[] Groups =
+    {
+        new(GMemory, "Traversal stutter", "",
+            "Stops the hitches you get while moving through the world, when the game asks for new graphics memory."),
+        new(GShaders, "Shader stutter", "",
+            "Stops the hitches you get the first time something new appears on screen."),
+        new(GPerf, "Performance and compatibility", "",
+            "Frame rate limit, CPU core choice, NVIDIA Reflex and other mods."),
+        new(GTrouble, "Logging and troubleshooting", "",
+            "What gets written to glidepath.log, and the keys you use in game."),
+    };
+
+    static readonly SettingOption[] Keys =
+    {
+        new("", "Off"), new("F1", "F1"), new("F2", "F2"), new("F3", "F3"), new("F4", "F4"), new("F5", "F5"),
+        new("F6", "F6"), new("F7", "F7"), new("F8", "F8"), new("F9", "F9"), new("F10", "F10"), new("F11", "F11"),
+        new("F12", "F12"), new("Pause", "Pause"), new("ScrollLock", "Scroll Lock"), new("Insert", "Insert"),
+        new("Home", "Home"), new("End", "End"),
+    };
+
+    public static readonly SettingDef[] All =
+    {
+        // ---------------- Traversal stutter (GPU memory) ----------------
+        new(GMemory, "Fix", "Suballocate", "Traversal stutter fix",
+            "The main fix. Games stutter while you move through the world because they ask Windows for new " +
+            "graphics memory one piece at a time, and each request can take several milliseconds.\n\n" +
+            "With this on, Glidepath reserves a few large blocks of graphics memory up front and hands out " +
+            "pieces of them instantly.\n\nYou can also switch it on and off while playing with the in-game key below.",
+            SettingKind.Toggle, "1", LiveReload: true),
+        new(GMemory, "Fix", "ToggleKey", "In-game on/off key",
+            "Press this key while playing to switch the traversal fix on or off. A rising chime means on, " +
+            "a falling chime means off. Handy for comparing with and without the fix.",
+            SettingKind.Choice, "F9", Options: Keys, LiveReload: true),
+        new(GMemory, "Fix", "SuballocateZeroed", "Include memory the game wants cleared",
+            "Some memory has to start out blank (all zeros). Normally that is left to Windows, which is slow. " +
+            "With this on, it gets its own pool of fresh, already-blank memory.\n\nRecommended for most games.",
+            SettingKind.Toggle, "0"),
+        new(GMemory, "Fix", "ZeroedGpuWrittenTextures", "Include cleared textures the GPU draws into",
+            "Extends the option above to textures the graphics card writes to itself. They come from fresh " +
+            "memory, so nothing left over from earlier can show up in them.",
+            SettingKind.Toggle, "0"),
+        new(GMemory, "Fix", "SuballocateRenderTargets", "Include screen buffers (render targets)",
+            "Games sometimes re-create all their screen-sized buffers at once: when you open the pause menu, " +
+            "change resolution, or enter a new area. That can cost 50-150 ms in one frame.\n\n" +
+            "With this on, those buffers come from the pool too, and Glidepath prepares each one before the game " +
+            "uses it.\n\nTurn it off if you see flicker, black areas or garbage on screen.",
+            SettingKind.Toggle, "0"),
+        new(GMemory, "Fix", "RaiseCopyQueue", "Faster texture uploads",
+            "Gives the game's texture-upload work high priority on the graphics card, so new areas finish " +
+            "loading their textures sooner.",
+            SettingKind.Toggle, "1"),
+        new(GMemory, "Fix", "RenderTargetsNotZeroed", "Skip clearing new screen buffers",
+            "Screen buffers that stay outside the pool are normally cleared by Windows when they are made, which " +
+            "takes time. The game draws over them anyway, so the clearing can usually be skipped.\n\n" +
+            "Only matters when 'Include screen buffers' is off.",
+            SettingKind.Toggle, "0", Advanced: true),
+        new(GMemory, "Advanced", "RaiseDirectQueue", "High priority for the game's main drawing",
+            "Raises the priority of the game's main graphics work on the card. Rarely helps; leave off unless " +
+            "testing.",
+            SettingKind.Toggle, "0", Advanced: true),
+        new(GMemory, "Advanced", "SuballocateGpuWrittenTextures", "Include every texture the GPU draws into",
+            "Pools all textures the graphics card writes to, not only the cleared ones. Some games show corrupted " +
+            "lighting or shadows with this on. Test before keeping it.",
+            SettingKind.Toggle, "0", Advanced: true, Experimental: true),
+        new(GMemory, "Fix", "BlockMB", "Block size",
+            "How big each reserved block of graphics memory is. Bigger blocks fit bigger requests (needed for " +
+            "screen buffers) but hold more memory.\n\nUse 256 MB when 'Include screen buffers' is on.",
+            SettingKind.Choice, "128", Advanced: true,
+            Options: new[] { new SettingOption("64", "64 MB"), new SettingOption("128", "128 MB"), new SettingOption("256", "256 MB") }),
+        new(GMemory, "Fix", "PrewarmBlocks", "Blocks made at startup",
+            "How many blocks are reserved as soon as the game starts, so the first areas don't wait for them. " +
+            "More blocks are added automatically as needed.",
+            SettingKind.Number, "4", Advanced: true, Min: 0, Max: 16, Unit: "blocks"),
+        new(GMemory, "Fix", "MaxPoolMB", "Pool size limit",
+            "The most graphics memory the pool may hold. 0 = automatic: up to 40% of what Windows gives the game, " +
+            "and it never grows once the card is 90% full.\n\nOnly set a number if the game runs out of video memory.",
+            SettingKind.Number, "0", Advanced: true, Min: 0, Max: 16384, Unit: "MB (0 = automatic)"),
+        new(GMemory, "Fix", "MaxResourceKB", "Largest request pooled",
+            "Requests bigger than this go to Windows as normal. Raise it to 131072 (128 MB) when pooling screen " +
+            "buffers, which can be large at 4K.",
+            SettingKind.Number, "16384", Advanced: true, Min: 64, Max: 262144, Unit: "KB"),
+        new(GMemory, "Fix", "HostBlockMB", "Upload block size",
+            "Block size for the memory the game uses to send data to the graphics card.",
+            SettingKind.Number, "32", Advanced: true, Min: 4, Max: 64, Unit: "MB"),
+        new(GMemory, "Fix", "MaxHostPoolMB", "Upload pool limit",
+            "The most system memory the upload pool may hold.",
+            SettingKind.Number, "512", Advanced: true, Min: 16, Max: 2048, Unit: "MB"),
+
+        // ---------------- Shader stutter ----------------
+        new(GShaders, "Shaders", "Record", "Remember shaders",
+            "Saves every shader the game builds on your PC to glidepath_pipelines.bin, next to the game. " +
+            "The next time you play, they can be prepared before you need them.\n\nThe file holds the game's own " +
+            "shaders, so it stays on your PC.",
+            SettingKind.Toggle, "1"),
+        new(GShaders, "Shaders", "Preload", "Prepare remembered shaders at startup",
+            "When the game starts, builds every remembered shader in the background, so scene changes and new " +
+            "effects don't stutter. From the second play session on, most shader stutter is gone.",
+            SettingKind.Toggle, "1"),
+        new(GShaders, "Shaders", "Hold", "Keep prepared shaders ready",
+            "Keeps prepared shaders in memory and hands them straight back when the game asks. Costs some RAM " +
+            "(around 1-1.5 GB in big games).",
+            SettingKind.Toggle, "1"),
+        new(GShaders, "Shaders", "Ahead", "Build shaders before the game needs them",
+            "Uses a recipe file (glidepath_recipes.bin) that lists the shaders a game is known to use. While a level " +
+            "loads, Glidepath finds them in the game's memory and builds them early, so even a first play session " +
+            "is smooth.\n\nOnly works for games that ship a recipe file, and only with the game version it was made for.",
+            SettingKind.Toggle, "0"),
+        new(GShaders, "Shaders", "AheadCompute", "Also build effect shaders nobody recorded",
+            "Builds compute shaders (used for lighting, particles and post effects) as soon as they appear in memory, " +
+            "even if the recipe file doesn't list them. Covers areas the recipe file doesn't.",
+            SettingKind.Toggle, "1"),
+        new(GShaders, "Shaders", "Async", "Stand-in shaders",
+            "When the game needs a shader that isn't ready, it gets a stand-in right away and the real one builds " +
+            "in the background. Instead of a stutter, something may appear a few frames late the first time.\n\n" +
+            "Turn it off if you see flicker or objects missing for more than a moment.",
+            SettingKind.Toggle, "0", Experimental: true),
+        new(GShaders, "Shaders", "AsyncCompute", "Stand-ins for effect shaders",
+            "Also uses stand-ins for compute shaders. An effect can be skipped for a moment instead (a brief flash " +
+            "or a frame of wrong lighting). In some games this caused lasting glitches or GPU hangs.",
+            SettingKind.Toggle, "0", Advanced: true, Experimental: true),
+        new(GShaders, "Shaders", "AsyncComputeGuard", "Protect effect stand-ins",
+            "While an effect shader builds, holds back drawing that depends on it. Keep on whenever 'Stand-ins for " +
+            "effect shaders' is on.",
+            SettingKind.Toggle, "1", Advanced: true),
+        new(GShaders, "Shaders", "AsyncWithD3D12Mod", "Allow stand-ins next to d3d12.dll mods",
+            "Stand-ins switch themselves off when another mod installed as d3d12.dll (such as an upscaler or frame " +
+            "generation mod) is running, because they crashed together in testing. Turn this on only to test.",
+            SettingKind.Toggle, "0", Advanced: true, Experimental: true),
+        new(GShaders, "Shaders", "PreloadThreads", "CPU threads for preparing shaders",
+            "How many CPU threads prepare remembered shaders at startup. 0 = automatic.",
+            SettingKind.Number, "0", Advanced: true, Min: 0, Max: 64, Unit: "threads (0 = automatic)"),
+        new(GShaders, "Shaders", "AheadThreads", "CPU threads for building ahead",
+            "How many CPU threads build shaders ahead of the game. 0 = automatic.",
+            SettingKind.Number, "0", Advanced: true, Min: 0, Max: 64, Unit: "threads (0 = automatic)"),
+        new(GShaders, "Shaders", "AheadScanThreads", "CPU threads for finding shaders",
+            "How many threads search the game's memory for shaders while a level loads. Fewer threads disturb " +
+            "the game less; more find shaders sooner.",
+            SettingKind.Number, "8", Advanced: true, Min: 1, Max: 32, Unit: "threads"),
+        new(GShaders, "Shaders", "AsyncThreads", "CPU threads for stand-in builds",
+            "How many CPU threads build the real shaders behind stand-ins. 0 = automatic (all but two).",
+            SettingKind.Number, "0", Advanced: true, Min: 0, Max: 64, Unit: "threads (0 = automatic)"),
+        new(GShaders, "Shaders", "AsyncMaxQueue", "Most stand-ins at once",
+            "If a loading burst asks for more new shaders than this, the extra ones are built the normal way.",
+            SettingKind.Number, "256", Advanced: true, Min: 1, Max: 65536, Unit: "shaders"),
+        new(GShaders, "Shaders", "MaxHeld", "Most shaders kept ready",
+            "The most prepared shaders kept in memory.",
+            SettingKind.Number, "60000", Advanced: true, Min: 0, Max: 1000000, Unit: "shaders"),
+
+        // ---------------- Performance and compatibility ----------------
+        new(GPerf, "FrameRate", "MaxFps", "Frame rate limit",
+            "Caps the frame rate with even frame pacing. 0 = no limit (use the game's or your driver's limiter).\n\n" +
+            "Changes apply while the game runs.",
+            SettingKind.Number, "0", Min: 0, Max: 2000, Unit: "FPS (0 = off)", LiveReload: true),
+        new(GPerf, "Advanced", "CacheCores", "Keep the game on the V-Cache cores",
+            "For AMD Ryzen X3D processors with two dies (such as the 7950X3D or 9950X3D). Keeps the game on the die " +
+            "with the extra cache, which runs games faster.\n\nAMD's driver only does this for games it recognizes. " +
+            "'Automatic' does it only when such a processor is found. Does nothing on other processors.",
+            SettingKind.Choice, "0",
+            Options: new[] { new SettingOption("0", "Off (Windows decides)"), new SettingOption("1", "On"), new SettingOption("auto", "Automatic") }),
+        new(GPerf, "Reflex", "Reflex", "Allow NVIDIA Reflex",
+            "Leaves NVIDIA Reflex to the game. DLSS Frame Generation needs it, so keep this on unless told otherwise.",
+            SettingKind.Toggle, "1"),
+        new(GPerf, "Advanced", "LoadD3D12Early", "Load DirectX 12 early",
+            "Loads Windows' DirectX 12 as soon as the game starts, so Glidepath is ready before the game draws " +
+            "anything.\n\nTurn it OFF if you use another mod installed as d3d12.dll (OptiScaler, RE4RS, SCSKiller and " +
+            "similar): with it on, the game may not start.",
+            SettingKind.Toggle, "1"),
+        new(GPerf, "UE", "Enabled", "Apply engine tweaks (Unreal Engine)",
+            "For Unreal Engine games: writes Glidepath's engine settings (smoother streaming, crash tracking off) into " +
+            "the game's Engine.ini every launch. Only the listed settings are changed; the rest of the file is kept.",
+            SettingKind.Toggle, "1"),
+        new(GPerf, "UE", "ConfigFolder", "Game's settings folder name",
+            "The folder under %LOCALAPPDATA% where an Unreal Engine game keeps Saved\\Config. Usually set by the " +
+            "game's profile; leave empty if unsure.",
+            SettingKind.Text, "", Advanced: true),
+
+        // ---------------- Logging and troubleshooting ----------------
+        new(GTrouble, "Advanced", "Logging", "Log detail",
+            "How much goes into glidepath.log, next to the game.\n\nNormal lists each stutter and its cause, plus a " +
+            "summary every 30 seconds, which is what's needed for bug reports. 'Everything' makes very large files.",
+            SettingKind.Choice, "2",
+            Options: new[] { new SettingOption("0", "Off"), new SettingOption("1", "Errors only"), new SettingOption("2", "Normal"), new SettingOption("3", "Everything") }),
+        new(GTrouble, "Advanced", "HitchMs", "Count as a stutter above",
+            "A frame that takes longer than this is logged as a stutter, with its cause.",
+            SettingKind.Number, "20", Min: 1, Max: 1000, Unit: "ms"),
+        new(GTrouble, "Advanced", "CaptureKey", "Stutter marker key",
+            "Press this key in game the moment you feel a stutter. The log marks that moment, which makes it much " +
+            "easier to find the cause.",
+            SettingKind.Choice, "F8", Options: Keys),
+        new(GTrouble, "Advanced", "CrashInfo", "GPU crash reports",
+            "If the graphics driver crashes, saves a report (glidepath_crash_<date>.log) next to the game.\n\n" +
+            "'Detailed' also asks Windows for the exact GPU command that failed; it can cost a little performance.",
+            SettingKind.Choice, "1",
+            Options: new[] { new SettingOption("0", "Off"), new SettingOption("1", "On"), new SettingOption("2", "Detailed") }),
+    };
+
+    public static SettingDef? Find(string section, string key) =>
+        All.FirstOrDefault(d => d.Section.Equals(section, StringComparison.OrdinalIgnoreCase) &&
+                                d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+}

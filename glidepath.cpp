@@ -123,7 +123,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.5.5";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.5.6";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -848,7 +848,11 @@ static void Log2(const char* fmt, ...)
 // it didn't recognize ran spread over both dies (Galactic Racer, 2026-12-02).
 static void KeepOnCacheCores(const char* ini)
 {
-    if (!GetPrivateProfileIntA("Advanced", "CacheCores", 0, ini)) { Log("CPU: CacheCores = 0 - Windows picks the cores"); return; }
+    char val[32] = "0";
+    GetPrivateProfileStringA("Advanced", "CacheCores", "0", val, sizeof(val), ini);
+    bool isAuto = _stricmp(val, "auto") == 0;
+    bool isOn   = isAuto || _stricmp(val, "1") == 0 || _stricmp(val, "on") == 0 || _stricmp(val, "true") == 0;
+    if (!isOn) { Log("CPU: CacheCores = 0 - Windows picks the cores"); return; }
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
     if (!len) return;
@@ -1910,7 +1914,9 @@ static void SubGiveBack(SubPool& p)
     }
     if (zeroed) InterlockedExchange64(&g_subDead[&p - g_sub.pools], SubDeadPages(p));
     ReleaseSRWLockExclusive(&g_sub.lock);
-    int idleGive = (emptyNow > 1) ? (idleOld < emptyNow - 1 ? idleOld : emptyNow - 1) : 0;
+    LONG64 targetFree = SubTargetFreePages(p);
+    int keepEmpty = (&p == &g_sub.pools[POOL_ZEROED]) ? 2 : 1;
+    int idleGive = (emptyNow > keepEmpty) ? (idleOld < emptyNow - keepEmpty ? idleOld : emptyNow - keepEmpty) : 0;
     if (!off && !tight && !zeroed && !idleGive) return;
     ID3D12Heap* heaps[SUB_MAX_BLOCKS];
     int n = 0, recycled = 0;
@@ -1920,7 +1926,11 @@ static void SubGiveBack(SubPool& p)
         SubBlock* b = p.blocks[i];
         if (b->freePages != b->pages) { ++i; continue; }
         bool used = zeroed && b->pages - b->bump < b->pages / 4;
-        bool idle = idleGive > 0 && b->emptySince && now - b->emptySince > idleTicks;
+        // Never give back an idle block if doing so would drop freePages below SubTargetFreePages(p),
+        // or SubGrowThread would immediately allocate a replacement block on the very next pass.
+        LONG64 avail = (LONG64)SubBlockAvail(b);
+        bool idle = idleGive > 0 && b->emptySince && now - b->emptySince > idleTicks &&
+                    (p.freePages - avail >= targetFree);
         if (!off && !tight && !used && !idle) { ++i; continue; }
         if (idle && !off && !tight) --idleGive;
         if (used && !off && !tight) ++recycled;
@@ -2094,26 +2104,42 @@ struct RtCtx { ID3D12CommandAllocator* alloc; ID3D12GraphicsCommandList* list; U
 static RtCtx g_rtCtx[16];
 static int   g_rtCtxN;
 static ID3D12CommandQueue* g_rtLastQueue;   // where the last batch went
+static ID3D12CommandQueue* g_rtWaitedQ[8];  // other queues that already GPU-waited on g_rtFenceValue
+static int                 g_rtWaitedN;
 static thread_local bool t_rtFlushing = false;
 static volatile LONG g_rtWaits;
 static volatile LONG g_rtInFlight;          // a batch was submitted and hasn't been seen finished yet
+
+static void RtGpuWait(ID3D12CommandQueue* q)
+{
+    for (int i = 0; i < g_rtWaitedN; ++i) if (g_rtWaitedQ[i] == q) return;
+    t_rtFlushing = true;
+    HRESULT hr = q->Wait(g_rtFence, g_rtFenceValue);
+    t_rtFlushing = false;
+    InterlockedIncrement(&g_rtWaits);
+    if (SUCCEEDED(hr))
+    {
+        if (g_rtWaitedN < 8) g_rtWaitedQ[g_rtWaitedN++] = q;
+    }
+    else
+    {   // fallback to CPU wait only if GPU queue Wait is rejected
+        g_rtFence->SetEventOnCompletion(g_rtFenceValue, g_rtEvent);
+        WaitForSingleObject(g_rtEvent, 5000);
+        InterlockedExchange(&g_rtInFlight, 0);
+        g_rtWaitedN = 0;
+    }
+}
 
 static void RtInitFlush(ID3D12CommandQueue* q, bool direct)
 {
     if (t_rtFlushing) return;
     AcquireSRWLockExclusive(&g_rtLock);
     LONG n = g_rtQueued;
-    // an earlier batch still running on another queue: this one must not get ahead of it
+    // an earlier batch still running on another queue: GPU-wait on this queue (no CPU stall)
     if (g_rtInFlight && g_rtFence)
     {
-        if (g_rtFence->GetCompletedValue() >= g_rtFenceValue) InterlockedExchange(&g_rtInFlight, 0);
-        else if (g_rtLastQueue != q)
-        {
-            InterlockedIncrement(&g_rtWaits);
-            g_rtFence->SetEventOnCompletion(g_rtFenceValue, g_rtEvent);
-            WaitForSingleObject(g_rtEvent, 5000);
-            InterlockedExchange(&g_rtInFlight, 0);
-        }
+        if (g_rtFence->GetCompletedValue() >= g_rtFenceValue) { InterlockedExchange(&g_rtInFlight, 0); g_rtWaitedN = 0; }
+        else if (g_rtLastQueue != q) RtGpuWait(q);
     }
     if (n > 0)
     {
@@ -2154,10 +2180,12 @@ static void RtInitFlush(ID3D12CommandQueue* q, bool direct)
                 if (ok) ++g_rtCtxN; else c = NULL;
             }
             else
-            {   // all sixteen still running: wait for the oldest batch, then take the first
-                g_rtFence->SetEventOnCompletion(g_rtFenceValue, g_rtEvent);
+            {   // all sixteen still running: wait for the oldest batch, then reuse it
+                int oldest = 0;
+                for (int i = 1; i < g_rtCtxN; ++i) if (g_rtCtx[i].value < g_rtCtx[oldest].value) oldest = i;
+                g_rtFence->SetEventOnCompletion(g_rtCtx[oldest].value, g_rtEvent);
                 WaitForSingleObject(g_rtEvent, 5000);
-                c = &g_rtCtx[0];
+                c = &g_rtCtx[oldest];
                 ok = SUCCEEDED(c->alloc->Reset()) && SUCCEEDED(c->list->Reset(c->alloc, NULL));
             }
         }
@@ -2182,13 +2210,9 @@ static void RtInitFlush(ID3D12CommandQueue* q, bool direct)
             t_rtFlushing = false;
             c->value = g_rtFenceValue;
             g_rtLastQueue = target;
+            g_rtWaitedN = 0;
             InterlockedExchange(&g_rtInFlight, 1);
-            if (target != q)
-            {   // the mod's own queue: the game's queue must not run before it has finished
-                InterlockedIncrement(&g_rtWaits);
-                g_rtFence->SetEventOnCompletion(g_rtFenceValue, g_rtEvent);
-                WaitForSingleObject(g_rtEvent, 5000);
-            }
+            if (target != q) RtGpuWait(q);             // GPU-side sync on the game's queue (no CPU stall)
         }
         else if (!g_rtDropped) Log("RT: couldn't initialize pooled render targets - set SuballocateRenderTargets = 0 if anything looks wrong");
         for (LONG i = 0; i < n; ++i) g_rtQueue[i].res->Release();
