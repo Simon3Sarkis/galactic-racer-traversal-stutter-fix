@@ -890,6 +890,8 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
     a->stream.resize((a->size + 7) / 8 + 1);
     BYTE* w = (BYTE*)a->stream.data();
     memcpy(w, p, a->size);
+    bool hasInput = false, hasMesh = false, depthEnable = true;
+    DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     for (size_t off = 0; off < a->size; )
     {
         UINT type = *(const UINT*)(p + off);
@@ -899,6 +901,12 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
         const BYTE* in = p + off + si.off;
         BYTE* out = w + off + si.off;
         off += si.size;
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT)
+            dsvFormat = *(const DXGI_FORMAT*)in;
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL ||
+                 type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 ||
+                 type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+            depthEnable = (*(const BOOL*)in) != FALSE;
         switch (si.kind)
         {
         case K_RAW: break;
@@ -910,6 +918,7 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
             D3D12_SHADER_BYTECODE sb = *(const D3D12_SHADER_BYTECODE*)in;
             if (sb.pShaderBytecode && sb.BytecodeLength)
             {
+                if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) hasMesh = true;
                 a->blobs.emplace_back((const BYTE*)sb.pShaderBytecode, (const BYTE*)sb.pShaderBytecode + sb.BytecodeLength);
                 sb.pShaderBytecode = a->blobs.back().data();
             }
@@ -922,6 +931,7 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
             D3D12_INPUT_LAYOUT_DESC il = *(const D3D12_INPUT_LAYOUT_DESC*)in;
             if (il.pInputElementDescs && il.NumElements)
             {
+                hasInput = true;
                 a->layouts.emplace_back(il.pInputElementDescs, il.pInputElementDescs + il.NumElements);
                 for (auto& e : a->layouts.back())
                 {
@@ -957,6 +967,12 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
         }
         }
     }
+    // Never stand in for fullscreen / post-process / LUT / tonemapper / UI graphics passes:
+    // skipping a cached LUT or screen pass (e.g. UE5 CombineLUTs) turns the image purple or blank.
+    // Only 3D geometry passes (vertex input or mesh shader, with a depth buffer and depth testing on)
+    // are safe to hide briefly while compiling.
+    if (!a->compute && ((!hasInput && !hasMesh) || dsvFormat == DXGI_FORMAT_UNKNOWN || !depthEnable))
+        return false;
     return true;
 }
 

@@ -32,16 +32,32 @@ public partial class App : Application
 #pragma warning restore WPF0001
     }
 
+    bool _showingError;
+
     void OnUnhandled(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
+        e.Handled = true;
         try
         {
             string log = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GlidepathManager", "errors.log");
             File.AppendAllText(log, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {e.Exception}\r\n\r\n");
         }
         catch { }
-        MessageBox.Show($"Something went wrong:\n\n{e.Exception.Message}\n\nThe details were saved to %LOCALAPPDATA%\\GlidepathManager\\errors.log.",
+        // one message at a time: an error while drawing would otherwise repeat on every frame
+        if (_showingError) return;
+        _showingError = true;
+        try
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                try
+                {
+                    MessageBox.Show($"Something went wrong:\n\n{e.Exception.Message}\n\nThe details were saved to %LOCALAPPDATA%\\GlidepathManager\\errors.log.",
                         "Glidepath", MessageBoxButton.OK, MessageBoxImage.Error);
-        e.Handled = true;
+                }
+                finally { _showingError = false; }
+            });
+        }
+        catch { _showingError = false; }
     }
 }

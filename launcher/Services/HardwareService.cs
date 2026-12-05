@@ -23,6 +23,7 @@ public static class HardwareService
         };
 
         DetectL3Topology(info);
+        info.RamMB = TotalRamMB();
 
         if (File.Exists(precompileExePath))
         {
@@ -54,6 +55,20 @@ public static class HardwareService
         }
 
         return info;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MEMORYSTATUSEX
+    {
+        public uint dwLength, dwMemoryLoad;
+        public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
+    }
+    [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
+
+    public static ulong TotalRamMB()
+    {
+        var m = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+        return GlobalMemoryStatusEx(ref m) ? (m.ullTotalPhys >> 20) : 0;
     }
 
     private static string ReadCpuName()

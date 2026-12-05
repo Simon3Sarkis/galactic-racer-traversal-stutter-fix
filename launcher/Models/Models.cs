@@ -76,6 +76,7 @@ public class HardwareInfo
     public string GpuName { get; set; } = "";
     public string DriverVersion { get; set; } = "unknown";
     public ulong VramMB { get; set; }
+    public ulong RamMB { get; set; }
 }
 
 public enum InstallState { NotInstalled, UpToDate, UpdateAvailable }
@@ -367,12 +368,16 @@ public class HitchEvent
     public int Creates { get; set; }
     public int Committed { get; set; }
     public int Suballocated { get; set; }
+    public int Placed { get; set; }
     public double CreateMs { get; set; }
     public double ResidencyWaitMs { get; set; }
     public int Pipelines { get; set; }
     public double PipelinesMs { get; set; }
     public string TopThreads { get; set; } = "";
     public double EndTimeSec { get; set; }
+    public double CreateMB { get; set; }
+    public double KmtWaitMs { get; set; }
+    public bool FixOn { get; set; } = true;
     public string When => $"{(int)EndTimeSec / 60}:{(int)EndTimeSec % 60:00}";
 
     /// <summary>The most likely cause, in plain words, from what the frame spent its time on.</summary>
@@ -407,6 +412,25 @@ public class LogSummary
     public int ShadersAsked { get; set; }
     public int ShadersServed { get; set; }
     public int ShadersCompiled { get; set; }
+    public int ShadersNewToFile { get; set; }
+    /// <summary>Every hitch in the log, in order (TopHitches keeps only the worst).</summary>
+    public List<HitchEvent> AllHitches { get; set; } = new();
+    /// <summary>"SUB left with the game" counts: kind → number of requests the pool didn't take.</summary>
+    public Dictionary<string, int> LeftWithGame { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Requests that fell back to the driver because a pool hit its size limit.</summary>
+    public int FellBackAtCap { get; set; }
+    /// <summary>True when the game asked for D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT (0x800 / 0x1800) resources.</summary>
+    public bool HasNotResidentFlags { get; set; }
+    /// <summary>True when the log shows Unreal Engine thread names (RenderThread, RHIThread, GameThread).</summary>
+    public bool SawUeThreads { get; set; }
+    /// <summary>Average stand-in shader compile wait (ms) and skipped draw count when [Shaders] Async = 1.</summary>
+    public int StandInsAvgMs { get; set; }
+    public int StandInsDrawsSkipped { get; set; }
+    public int MaxSystemRamSpillMB { get; set; }
+    public int MaxVramMB { get; set; }
+    public int VramBudgetMB { get; set; }
+    public string DisplayLine { get; set; } = "";
+    public bool PreloadDone { get; set; }
     public int Marks { get; set; }
     public int CrashCount { get; set; }
     public List<string> CrashFiles { get; set; } = new();
@@ -426,4 +450,6 @@ public class AppSettings
     /// <summary>dx12 | all | installed | hidden</summary>
     public string LibraryFilter { get; set; } = "dx12";
     public bool CheckForUpdates { get; set; } = true;
+    /// <summary>Graphics driver seen at the last start, to offer preparing shaders after an update.</summary>
+    public string LastDriverVersion { get; set; } = "";
 }

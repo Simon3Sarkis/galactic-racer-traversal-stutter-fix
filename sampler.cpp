@@ -16,6 +16,12 @@
 //  stack ("stack"). tools/symbolize.py turns those into function names, with
 //  the game's PDB when it ships one.
 //
+//  Threads = auto (or "auto" in the list) is for games whose threads have no
+//  well-known names: it follows the thread that presents frames plus the
+//  busiest threads of the last 2 s, and names unnamed ones by the module and
+//  offset they started at. Functions exported by Windows' own DLLs (ntdll,
+//  kernelbase, ...) are written by name, so waits and file reads show as such.
+//
 //  Safety: while a thread is paused nothing here takes a lock or allocates.
 //  Stacks are walked with a module table built beforehand (each module's
 //  .pdata) and RtlVirtualUnwind, which only reads memory; every read is
@@ -56,6 +62,7 @@ struct Mod
     DWORD npdata;
     char name[64];
     char path[MAX_PATH];
+    std::unordered_map<DWORD, std::string>* exports;   // function RVA -> exported name (built on first use)
 };
 static std::vector<Mod> s_mods;   // sorted by base; only the sampler thread touches it
 
@@ -96,6 +103,10 @@ static void BuildModules()
         mods.push_back(m);
     }
     std::sort(mods.begin(), mods.end(), [](const Mod& a, const Mod& b) { return a.base < b.base; });
+    for (auto& m : mods)
+        for (auto& o : s_mods)
+            if (o.base == m.base && o.exports) { m.exports = o.exports; o.exports = NULL; break; }
+    for (auto& o : s_mods) delete o.exports;   // modules that went away
     s_mods.swap(mods);
 }
 
@@ -131,14 +142,14 @@ static const RUNTIME_FUNCTION* FuncOf(const Mod& m, UINT64 pc)
 // Samples
 // ----------------------------------------------------------------------------
 static const int MAX_FRAMES = 28;
-static const int MAX_THREADS = 8;
+static const int MAX_THREADS = 8;   // auto mode uses up to 5 of them
 static const int RING = 12288;   // ~4 s at 1000 Hz x 3 threads
 
-struct Sample { LONGLONG qpc; BYTE thread, n; UINT64 pc[MAX_FRAMES]; };
+struct Sample { LONGLONG qpc; DWORD tid; BYTE n; UINT64 pc[MAX_FRAMES]; };
 static Sample* s_ring;
 static LONG64  s_written;
 
-struct Tracked { DWORD tid; HANDLE h; char name[48]; };
+struct Tracked { DWORD tid; HANDLE h; char name[64]; bool byName; };
 static Tracked s_threads[MAX_THREADS];
 static int     s_nThreads;
 
@@ -186,7 +197,7 @@ static void SampleThread(int t)
     else { ++s_dropContext; s_lastCtxError = GetLastError(); }
     ResumeThread(h);
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
-    s->qpc = q.QuadPart; s->thread = (BYTE)t;
+    s->qpc = q.QuadPart; s->tid = s_threads[t].tid;
     if (s->n) s_written++;
 }
 
@@ -207,6 +218,99 @@ static bool NameWanted(const char* name)
     return false;
 }
 
+// A thread's name: its description, or where it started (module+offset) when it has none.
+typedef LONG (NTAPI* PFN_NtQIT)(HANDLE, int, PVOID, ULONG, PULONG);
+static std::unordered_map<DWORD, std::string> s_names2;   // every thread ever sampled (reports name old samples)
+static std::string Where(UINT64 pc, bool function);
+static void ThreadName(HANDLE h, DWORD tid, char* out, size_t size)
+{
+    out[0] = 0;
+    PWSTR wname = NULL;
+    if (SUCCEEDED(GetThreadDescription(h, &wname)) && wname)
+    {
+        WideCharToMultiByte(CP_UTF8, 0, wname, -1, out, (int)size, NULL, NULL);
+        LocalFree(wname);
+    }
+    if (out[0]) return;
+    static PFN_NtQIT qit = (PFN_NtQIT)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    UINT64 start = 0;
+    if (qit && qit(h, 9 /*ThreadQuerySetWin32StartAddress*/, &start, sizeof(start), NULL) == 0 && start)
+        _snprintf_s(out, size, _TRUNCATE, "thread %lu from %s", tid, Where(start, false).c_str());
+    else _snprintf_s(out, size, _TRUNCATE, "thread %lu", tid);
+}
+
+static bool s_auto;
+static volatile DWORD s_frameTid;   // the thread that presents frames (glidepath.cpp tells us)
+static std::unordered_map<DWORD, ULONGLONG> s_cpuLast;
+
+static void Track(DWORD tid, HANDLE h, bool byName)
+{
+    if (s_nThreads >= MAX_THREADS) { CloseHandle(h); return; }
+    Tracked& t = s_threads[s_nThreads++];
+    t.tid = tid; t.h = h; t.byName = byName;
+    ThreadName(h, tid, t.name, sizeof(t.name));
+    s_names2[tid] = t.name;
+    SLOG("HITCHREC: sampling %s", t.name);
+}
+
+// Auto: the frame thread plus the busiest threads of the last 2 s (at least 10% of a core each).
+static void AutoPick(double seconds)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te = { sizeof(te) };
+    DWORD me = GetCurrentProcessId(), self = GetCurrentThreadId();
+    std::vector<std::pair<ULONGLONG, DWORD>> busy;
+    std::unordered_map<DWORD, ULONGLONG> now;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+    {
+        if (te.th32OwnerProcessID != me || te.th32ThreadID == self) continue;
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        FILETIME c, e, k, u;
+        if (GetThreadTimes(h, &c, &e, &k, &u))
+        {
+            ULONGLONG cpu = ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);
+            now[te.th32ThreadID] = cpu;
+            auto it = s_cpuLast.find(te.th32ThreadID);
+            if (it != s_cpuLast.end() && cpu > it->second) busy.push_back({ cpu - it->second, te.th32ThreadID });
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    s_cpuLast.swap(now);
+    std::sort(busy.begin(), busy.end(), [](auto& a, auto& b) { return a.first > b.first; });
+
+    std::vector<DWORD> want;
+    if (s_frameTid) want.push_back((DWORD)s_frameTid);
+    ULONGLONG floor = (ULONGLONG)(seconds * 0.10 * 1e7);   // 100 ns units
+    for (auto& b : busy)
+    {
+        if ((int)want.size() >= 5) break;
+        if (b.first < floor) break;
+        if (std::find(want.begin(), want.end(), b.second) == want.end()) want.push_back(b.second);
+    }
+    // drop auto threads no longer wanted, then add the new ones
+    for (int i = 0; i < s_nThreads; )
+    {
+        Tracked& t = s_threads[i];
+        if (!t.byName && std::find(want.begin(), want.end(), t.tid) == want.end())
+        {
+            CloseHandle(t.h);
+            s_threads[i] = s_threads[--s_nThreads];
+        }
+        else ++i;
+    }
+    for (DWORD tid : want)
+    {
+        bool have = false;
+        for (int i = 0; i < s_nThreads && !have; ++i) have = s_threads[i].tid == tid;
+        if (have) continue;
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+        if (h) Track(tid, h, false);
+    }
+}
+
 static void FindThreads()
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -221,19 +325,13 @@ static void FindThreads()
         if (known) continue;
         HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
         if (!h) continue;
-        PWSTR wname = NULL; char name[48] = "";
+        PWSTR wname = NULL; char name[64] = "";
         if (SUCCEEDED(GetThreadDescription(h, &wname)) && wname)
         {
             WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof(name), NULL, NULL);
             LocalFree(wname);
         }
-        if (name[0] && NameWanted(name))
-        {
-            Tracked& t = s_threads[s_nThreads++];
-            t.tid = te.th32ThreadID; t.h = h;
-            strncpy_s(t.name, sizeof(t.name), name, _TRUNCATE);
-            SLOG("HITCHREC: sampling %s (thread %lu)", name, te.th32ThreadID);
-        }
+        if (name[0] && _stricmp(name, "auto") != 0 && NameWanted(name)) Track(te.th32ThreadID, h, true);
         else CloseHandle(h);
     }
     CloseHandle(snap);
@@ -256,14 +354,51 @@ void SamplerOnHitch(LONGLONG frameEnd, LONGLONG frameTicks, double atMs)
     InterlockedExchange(&s_reqHead, h + 1);
 }
 
+// The module's exported functions by RVA (Windows' DLLs export the calls games wait in).
+// Raw reads are guarded in a helper without C++ objects (__try can't unwind them).
+static bool ExportEntry(UINT64 base, DWORD i, DWORD& count, DWORD& rva, const char*& name)
+{
+    __try
+    {
+        IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+        IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
+        IMAGE_DATA_DIRECTORY& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!dd.VirtualAddress) { count = 0; return false; }
+        IMAGE_EXPORT_DIRECTORY* ed = (IMAGE_EXPORT_DIRECTORY*)(base + dd.VirtualAddress);
+        count = ed->NumberOfNames;
+        if (i >= count) return false;
+        WORD ord = ((WORD*)(base + ed->AddressOfNameOrdinals))[i];
+        rva = ((DWORD*)(base + ed->AddressOfFunctions))[ord];
+        if (rva >= dd.VirtualAddress && rva < dd.VirtualAddress + dd.Size) return false;   // forwarded
+        name = (const char*)(base + ((DWORD*)(base + ed->AddressOfNames))[i]);
+        volatile char c = name[0]; (void)c;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { count = 0; return false; }
+}
+
+static void ReadExports(Mod& m)
+{
+    m.exports = new std::unordered_map<DWORD, std::string>();
+    DWORD count = 1, rva = 0; const char* name = NULL;
+    for (DWORD i = 0; i < count && i < 20000; ++i)
+        if (ExportEntry(m.base, i, count, rva, name)) (*m.exports)[rva] = name;
+}
+
 static std::string Where(UINT64 pc, bool function)
 {
     int mi = ModOf(pc);
-    char b[128];
+    char b[160];
     if (mi < 0) { _snprintf_s(b, sizeof(b), _TRUNCATE, "?+0x%llX", (unsigned long long)pc); return b; }
-    const Mod& m = s_mods[mi];
+    Mod& m = s_mods[mi];
     UINT64 at = pc;
     if (function) { const RUNTIME_FUNCTION* f = FuncOf(m, pc); if (f) at = m.base + f->BeginAddress; }
+    if (function)
+    {
+        if (!m.exports) ReadExports(m);
+        auto it = m.exports->find((DWORD)(at - m.base));
+        if (it != m.exports->end()) { _snprintf_s(b, sizeof(b), _TRUNCATE, "%s!%s", m.name, it->second.c_str()); return b; }
+    }
     _snprintf_s(b, sizeof(b), _TRUNCATE, "%s+0x%llX", m.name, (unsigned long long)(at - m.base));
     return b;
 }
@@ -291,7 +426,15 @@ static void Report(const Request& r)
             r.dur * 1000.0 / s_freq, r.atMs, s_dropSuspend, s_dropContext, s_lastCtxError, s_dropEmpty);
     LONG64 last = s_written;
     LONG64 first = last > RING ? last - RING : 0;
-    for (int t = 0; t < s_nThreads; ++t)
+    // every thread with samples in the window (auto mode can change threads between reports)
+    std::vector<DWORD> tids;
+    for (LONG64 i = last - 1; i >= first; --i)
+    {
+        const Sample& s = s_ring[i % RING];
+        if (s.qpc < from) break;
+        if (s.qpc <= to && std::find(tids.begin(), tids.end(), s.tid) == tids.end()) tids.push_back(s.tid);
+    }
+    for (DWORD tid : tids)
     {
         std::unordered_map<std::string, int> self, incl;
         int samples = 0;
@@ -299,7 +442,7 @@ static void Report(const Request& r)
         {
             const Sample& s = s_ring[i % RING];
             if (s.qpc < from) break;
-            if (s.qpc > to || s.thread != t) continue;
+            if (s.qpc > to || s.tid != tid) continue;
             ++samples;
             self[Where(s.pc[0], true)]++;
             std::vector<std::string> seen;
@@ -309,7 +452,8 @@ static void Report(const Request& r)
                 if (std::find(seen.begin(), seen.end(), w) == seen.end()) { seen.push_back(w); incl[w]++; }
             }
         }
-        fprintf(f, "  %s: %d samples\n", s_threads[t].name, samples);
+        auto nm = s_names2.find(tid);
+        fprintf(f, "  %s%s: %d samples\n", nm != s_names2.end() ? nm->second.c_str() : "thread", tid == s_frameTid ? " (presents frames)" : "", samples);
         if (!samples) continue;
         auto top = [&](std::unordered_map<std::string, int>& m, const char* label, size_t k) {
             std::vector<std::pair<std::string, int>> v(m.begin(), m.end());
@@ -337,9 +481,11 @@ static DWORD WINAPI SamplerThread(LPVOID)
         QueryPerformanceCounter(&q);
         if (q.QuadPart - lastScan > s_freq * 2)   // new threads and modules every 2 s
         {
+            double secs = lastScan ? (double)(q.QuadPart - lastScan) / s_freq : 0;
             lastScan = q.QuadPart;
-            if (s_nThreads < MAX_THREADS) FindThreads();   // until every configured thread is found (new ones keep appearing)
             BuildModules();
+            if (s_nThreads < MAX_THREADS) FindThreads();   // until every configured thread is found (new ones keep appearing)
+            if (s_auto) AutoPick(secs);
         }
         for (int t = 0; t < s_nThreads; ++t) SampleThread(t);
         static LONGLONG lastTest = 0;
@@ -368,6 +514,7 @@ static DWORD WINAPI SamplerThread(LPVOID)
 // Interface (glidepath.cpp)
 // ----------------------------------------------------------------------------
 void SamplerSetLog(PFN_Log fn) { s_log = fn; }
+void SamplerNoteFrameThread() { DWORD t = GetCurrentThreadId(); if (s_frameTid != t) s_frameTid = t; }
 
 void SamplerInit(const char* ini, const char* dir)
 {
@@ -377,6 +524,11 @@ void SamplerInit(const char* ini, const char* dir)
     s_testEverySec = GetPrivateProfileIntA("Diagnostics", "TestReportEverySec", 0, ini);
     GetPrivateProfileStringA("Diagnostics", "Threads", "GameThread,RenderThread,RHIThread", s_names, sizeof(s_names), ini);
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_freq = f.QuadPart;
+    {
+        char list[256]; strncpy_s(list, sizeof(list), s_names, _TRUNCATE);
+        char* ctx = NULL;
+        for (char* w = strtok_s(list, ", ", &ctx); w; w = strtok_s(NULL, ", ", &ctx)) if (_stricmp(w, "auto") == 0) s_auto = true;
+    }
     _snprintf_s(s_outPath, sizeof(s_outPath), _TRUNCATE, "%sglidepath_hitches.txt", dir);
     SLOG("config: [Diagnostics] HitchRecorder = %d | SampleHz = %d | Threads = %s", s_on, s_hz, s_names);
     if (!s_on) return;

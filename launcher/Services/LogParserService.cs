@@ -19,6 +19,16 @@ public static class LogParserService
         @"^SHADERS:\s*game asked (\d+)\s*\|\s*served at once (\d+)\s*\|\s*compiled by the driver (\d+)",
         RegexOptions.Compiled);
 
+    private static readonly Regex RxHitchExtra = new(
+        @"\) ([0-9.]+) MB \|.*?other KMT waits ([0-9.]+)", RegexOptions.Compiled);
+    private static readonly Regex RxSpill = new(@"VRAM (\d+) of (\d+) MB budget, (\d+) MB in system RAM", RegexOptions.Compiled);
+    private static readonly Regex RxNewToFile = new(@"new to the file (\d+)", RegexOptions.Compiled);
+    private static readonly Regex RxLeftKind = new(@"\s*(.+?) (\d+)\s*$", RegexOptions.Compiled);
+    private static readonly Regex RxFellBackCap = new(@"fell back \((\d+) at a pool cap\)", RegexOptions.Compiled);
+    private static readonly Regex RxNotResFlag = new(@"heap flags 0x([0-9A-Fa-f]+)", RegexOptions.Compiled);
+    private static readonly Regex RxPlaced = new(@"placed (\d+)", RegexOptions.Compiled);
+    private static readonly Regex RxStandIns = new(@"ready after avg ([0-9.]+) ms.*?draws skipped (\d+)", RegexOptions.Compiled);
+
     public static LogSummary Parse(string binDir)
     {
         var sum = new LogSummary();
@@ -63,10 +73,43 @@ public static class LogParserService
                     sum.ShadersServed = int.Parse(ms.Groups[2].Value, CultureInfo.InvariantCulture);
                     sum.ShadersCompiled = int.Parse(ms.Groups[3].Value, CultureInfo.InvariantCulture);
                 }
+                var nf = RxNewToFile.Match(line);
+                if (nf.Success) sum.ShadersNewToFile = int.Parse(nf.Groups[1].Value, CultureInfo.InvariantCulture);
+            }
+            else if (line.StartsWith("SHADERS: preload done")) sum.PreloadDone = true;
+            else if (line.StartsWith("SHADERS: stand-ins "))
+            {
+                var mst = RxStandIns.Match(line);
+                if (mst.Success)
+                {
+                    sum.StandInsAvgMs = (int)Math.Round(double.Parse(mst.Groups[1].Value, CultureInfo.InvariantCulture));
+                    sum.StandInsDrawsSkipped = int.Parse(mst.Groups[2].Value, CultureInfo.InvariantCulture);
+                }
+            }
+            else if (line.StartsWith("display:")) sum.DisplayLine = line.Trim();
+            else if (line.StartsWith("SUB left with the game"))
+            {
+                int colon = line.IndexOf(':');
+                foreach (string part in line[(colon + 1)..].Split('|'))
+                {
+                    var mk = RxLeftKind.Match(part);
+                    if (mk.Success) sum.LeftWithGame[mk.Groups[1].Value.Trim()] = int.Parse(mk.Groups[2].Value, CultureInfo.InvariantCulture);
+                }
+            }
+            else if (line.StartsWith("SUB: heap flags 0x") || line.StartsWith("RT: the game's first render target"))
+            {
+                var mf = RxNotResFlag.Match(line);
+                if (mf.Success && int.TryParse(mf.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int flags) && (flags & 0x800) != 0)
+                    sum.HasNotResidentFlags = true;
             }
             else if (line.StartsWith("AHEAD:")) sum.AheadLine = line.Trim();
             else if (line.StartsWith("MARK ") && line.Contains("by the player")) sum.Marks++;
-            else if (line.StartsWith("SUB fix ")) sum.SubSummaryLine = line.Trim();
+            else if (line.StartsWith("SUB fix "))
+            {
+                sum.SubSummaryLine = line.Trim();
+                var mc = RxFellBackCap.Match(line);
+                if (mc.Success) sum.FellBackAtCap = Math.Max(sum.FellBackAtCap, int.Parse(mc.Groups[1].Value, CultureInfo.InvariantCulture));
+            }
             else if (line.StartsWith("STATS 30 s:"))
             {
                 var m = RxStats.Match(line);
@@ -91,6 +134,13 @@ public static class LogParserService
                     sum.TotalFrames += w.Frames;
                     sum.TotalHitches += w.Hitches;
                     if (w.WorstMs > sum.OverallWorstMs) sum.OverallWorstMs = w.WorstMs;
+                    var sp = RxSpill.Match(line);
+                    if (sp.Success)
+                    {
+                        sum.MaxVramMB = Math.Max(sum.MaxVramMB, int.Parse(sp.Groups[1].Value, CultureInfo.InvariantCulture));
+                        sum.VramBudgetMB = int.Parse(sp.Groups[2].Value, CultureInfo.InvariantCulture);
+                        sum.MaxSystemRamSpillMB = Math.Max(sum.MaxSystemRamSpillMB, int.Parse(sp.Groups[3].Value, CultureInfo.InvariantCulture));
+                    }
                 }
             }
             else if (line.StartsWith("HITCH "))
@@ -98,17 +148,28 @@ public static class LogParserService
                 var m = RxHitch.Match(line);
                 if (m.Success)
                 {
+                    var ex = RxHitchExtra.Match(line);
+                    var pl = RxPlaced.Match(line);
+                    string topThreads = m.Groups[9].Value.Trim();
+                    if (topThreads.Contains("RenderThread", StringComparison.OrdinalIgnoreCase) ||
+                        topThreads.Contains("RHIThread", StringComparison.OrdinalIgnoreCase) ||
+                        topThreads.Contains("GameThread", StringComparison.OrdinalIgnoreCase))
+                        sum.SawUeThreads = true;
                     hitches.Add(new HitchEvent
                     {
+                        CreateMB = ex.Success ? double.Parse(ex.Groups[1].Value, CultureInfo.InvariantCulture) : 0,
+                        KmtWaitMs = ex.Success ? double.Parse(ex.Groups[2].Value, CultureInfo.InvariantCulture) : 0,
+                        FixOn = !line.Contains("| fix off |"),
                         FrameMs = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture),
                         Creates = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture),
                         Committed = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture),
                         Suballocated = int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture),
+                        Placed = pl.Success ? int.Parse(pl.Groups[1].Value, CultureInfo.InvariantCulture) : 0,
                         CreateMs = double.Parse(m.Groups[5].Value, CultureInfo.InvariantCulture),
                         ResidencyWaitMs = double.Parse(m.Groups[6].Value, CultureInfo.InvariantCulture),
                         Pipelines = int.Parse(m.Groups[7].Value, CultureInfo.InvariantCulture),
                         PipelinesMs = double.Parse(m.Groups[8].Value, CultureInfo.InvariantCulture),
-                        TopThreads = m.Groups[9].Value.Trim(),
+                        TopThreads = topThreads,
                         EndTimeSec = double.Parse(m.Groups[10].Value, CultureInfo.InvariantCulture) / 1000.0
                     });
                 }
@@ -121,6 +182,7 @@ public static class LogParserService
             sum.OverallAvgMs = weightedSum / sum.TotalFrames;
         }
 
+        sum.AllHitches = hitches;
         sum.TopHitches = hitches.OrderByDescending(h => h.FrameMs).Take(40).ToList();
         return sum;
     }

@@ -31,9 +31,31 @@ The download comes with **Glidepath Manager**, a Windows app that does the setup
 - installs, updates and uninstalls Glidepath in each game with one click;
 - shows every setting in plain words, with a **(!)** button that explains what it does,
   its default, and when a change takes effect;
-- shows what happened in your last session: frame rate, worst frame, each stutter and
-  its likely cause;
-- prepares shaders for every game in one go after a graphics driver update;
+- shows what happened in your last session: average frame rate, 1% and 0.1% lows, worst
+  frame, a frame-time graph, each stutter and its likely cause;
+- **Why it stuttered**: sorts every stutter of the last session by its cause (loading,
+  shaders being built, graphics memory requests, video memory running out, waits on the
+  driver or Windows, or the game's own code) and says for each whether Glidepath can fix
+  it, with a button for the setting that would help;
+- **Optimize** (one click): sets the game's Glidepath settings for this PC (video memory,
+  memory, processor) and for how the last session went, shows every change with its
+  reason, and can undo it. Games with a tested setup keep their memory settings; those
+  changes are offered as suggestions instead;
+- **compares two sessions** (A/B test): play the same part twice with one setting
+  changed and see which ran smoother and which settings differed, or compare the
+  traversal fix on and off inside one session (switch it with F9 while playing);
+- **Streaming and memory clean-up** for Unreal Engine games: engine settings that spread
+  world loading and memory clean-up over many frames, with two ready-made sets: **Any
+  PC** (no extra memory, safe everywhere) and **High-end PC** (adds bigger memory pools;
+  the setup Glidepath is tuned with, offered when the PC has 12 GB of video memory and
+  32 GB of RAM or more). You can also edit the lines yourself;
+- **PC check**: reads the Windows and driver settings that matter for stutter (GPU
+  scheduling, Game Mode, background recording, the driver's shader cache, page file,
+  memory) and explains each one. It only reads; the buttons open the Windows page;
+- notices a **graphics driver update** and offers to prepare shaders for every game that
+  needs it, in one go;
+- **Export report**: a zip with the logs, settings and last session for a bug report,
+  with your Windows user name taken out;
 - updates itself: when a new release is out, a bar at the top offers **Update now**, then
   **Update games** brings each game up to the new version with its settings kept.
 
@@ -84,7 +106,10 @@ it. Don't use mods in online modes that forbid them.
   are carved out of a few large blocks made ahead of time, instead of each one being a
   slow round trip to Windows and the driver. Newer versions also pool zero-filled
   memory, textures the GPU writes, and screen buffers (render targets), and give memory
-  back when the pools sit unused.
+  back when the pools sit unused. Since 0.6.0 they also take the upload and readback
+  buffers Northlight games (Control) make while you play, pass the game's paging
+  requests on in order without making it wait, and can take memory created as "not
+  resident" (Include not-resident memory requests, off by default).
 - **Remembered shaders**: every shader pipeline the game builds is recorded in
   `glidepath_pipelines.bin` beside the DLL. At the next launch they're built in the
   background and kept, so the game gets them back at once. The file holds your own
@@ -93,6 +118,13 @@ it. Don't use mods in online modes that forbid them.
   shader is still being built.
 - **Unreal Engine settings** written at every launch (smoother streaming, background
   shader compiles).
+- **Frame pacing**: a finer Windows timer (0.5 ms) so frame rate limits and waits are
+  steadier, and an optional cap just under the screen's refresh rate (for example
+  116 fps at 120 Hz), which keeps G-Sync / FreeSync in range without V-Sync's lag.
+- **Frame times** of every session are recorded in `glidepath_sessions\` beside the DLL
+  (8 bytes a frame; the last 20 sessions are kept) for the graph, lows and A/B compare.
+- **Hitch recorder** (`[Diagnostics] HitchRecorder`, off by default): for every hitch,
+  writes what the game's busiest threads were doing to `glidepath_hitches.txt`.
 - Logs every hitch to `glidepath.log` with its likely cause; **F9** switches the memory
   fix on and off while playing, **F8** marks a stutter in the log.
 

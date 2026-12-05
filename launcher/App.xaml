@@ -10,6 +10,8 @@
             <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
             <BooleanToVisibilityConverter x:Key="BoolToVis"/>
             <local:InverseBoolToVisConverter x:Key="InverseBoolToVis"/>
+            <local:BetterBrushConverter x:Key="BetterBrush"/>
+            <local:NullToCollapsedConverter x:Key="NullToCollapsed"/>
 
             <!-- Filter tab: a rounded chip, accent when selected -->
             <Style x:Key="FilterChip" TargetType="RadioButton">

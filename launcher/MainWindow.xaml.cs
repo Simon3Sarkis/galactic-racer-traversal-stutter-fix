@@ -31,6 +31,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private List<GameEntry> _games = new();
     private GameEntry? _game;
     private List<SettingRow> _rows = new();
+    // Streaming and memory clean-up card (Unreal Engine games)
+    private bool _engineLoading;
+    private bool _engineOrigEnabled;
+    private List<string> _engineOrigLines = new();
+    private string _engineOrigFolder = "";
     private CancellationTokenSource? _prepareCts;
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(5) };
 
@@ -69,6 +74,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _hw = await HardwareService.DetectAsync(_paths.PrecompileExe);
         TxtHardware.Text = HardwareLine();
         await RescanAsync();
+        CheckDriverChange();
 
         string[] args = Environment.GetCommandLineArgs();
         int u = Array.IndexOf(args, "--updated-from");
@@ -203,13 +209,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     // ------------------------------------------------------------------ navigation
 
-    enum Page { Library, Game, Shaders }
+    enum Page { Library, Game, Shaders, Check }
 
     void ShowPage(Page p)
     {
         LibraryPage.Visibility = p == Page.Library ? Visibility.Visible : Visibility.Collapsed;
         GamePage.Visibility = p == Page.Game ? Visibility.Visible : Visibility.Collapsed;
         ShadersPage.Visibility = p == Page.Shaders ? Visibility.Visible : Visibility.Collapsed;
+        CheckPage.Visibility = p == Page.Check ? Visibility.Visible : Visibility.Collapsed;
         BtnBack.Visibility = p == Page.Game ? Visibility.Visible : Visibility.Collapsed;
         TxtSearch.Parent.SetValue(VisibilityProperty, p == Page.Library ? Visibility.Visible : Visibility.Hidden);
         Title = p == Page.Game && _game != null ? $"{_game.Name} – Glidepath" : "Glidepath";
@@ -229,6 +236,28 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         ShowPage(Page.Shaders);
     }
 
+    void NavCheck_Checked(object sender, RoutedEventArgs e)
+    {
+        if (GamePage.Visibility == Visibility.Visible && !ConfirmLeave()) { NavLibrary.IsChecked = true; return; }
+        ShowPage(Page.Check);
+        RunChecks();
+    }
+
+    void RunCheck_Click(object sender, RoutedEventArgs e) { RunChecks(); ShowToast("Checked again."); }
+
+    async void RunChecks()
+    {
+        var hw = _hw;
+        ListChecks.ItemsSource = await Task.Run(() => SystemCheckService.Run(hw));
+    }
+
+    void OpenCheck_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is not string target) return;
+        try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); }
+        catch (Exception ex) { ShowError("Couldn't open it: " + ex.Message); }
+    }
+
     void Back_Click(object sender, RoutedEventArgs e)
     {
         if (!ConfirmLeave()) return;
@@ -244,12 +273,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <summary>Unsaved changes: ask. False = stay where we are.</summary>
     bool ConfirmLeave()
     {
-        if (!_rows.Any(r => r.IsDirty)) return true;
+        if (!_rows.Any(r => r.IsDirty) && !EngineDirty) return true;
         var answer = MessageBox.Show(this, $"Save your changes to {_game?.Name}'s settings?", "Unsaved changes",
                                      MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
         if (answer == MessageBoxResult.Cancel) return false;
         if (answer == MessageBoxResult.Yes) return SaveSettings();
         foreach (var r in _rows) r.Value = r.Original;
+        RevertEngineCard();
         return true;
     }
 
@@ -264,6 +294,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     void ShowGame(GameEntry g, bool askToSave)
     {
         if (askToSave && _game != g && !ConfirmLeave()) return;
+        if (_game != g) { OptimizeCard.Visibility = Visibility.Collapsed; _optimizeBackup = null; }
         _game = g;
         _discovery.RefreshGameStatus(g, _hw, _warm);
 
@@ -394,8 +425,146 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             .Select(d => new SettingRow(d, values.TryGetValue($"{d.Section}:{d.Key}", out var v) ? v : null))
             .ToList();
         foreach (var r in _rows) r.PropertyChanged += Row_PropertyChanged;
+        LoadEngineCard(values, source);
         BuildSettingGroups();
         UpdateSaveBar();
+    }
+
+    // ------------------------------------------------------------------ streaming and memory clean-up
+
+    sealed record EnginePresetItem(string Id, string Label, IReadOnlyList<string>? Lines)
+    {
+        public override string ToString() => Label;
+    }
+
+    void LoadEngineCard(Dictionary<string, string> values, string source)
+    {
+        var g = _game!;
+        bool isUe = g.Engine.StartsWith("UE") || EngineTweaksService.FindUeRootAndProject(g.BinDir) != null;
+        EngineCard.Visibility = isUe ? Visibility.Visible : Visibility.Collapsed;
+        if (!isUe) return;
+
+        _engineLoading = true;
+        _engineOrigEnabled = !values.TryGetValue("UE:Enabled", out var en) || en.Trim() != "0";
+        _engineOrigLines = EngineTweaksService.ReadSection(source, EngineTweaksService.Section);
+        _engineOrigFolder = values.TryGetValue("UE:ConfigFolder", out var cf) ? cf.Trim() : "";
+
+        var rec = EngineTweaksService.RecommendedFor(_hw);
+        string Mark(EnginePreset p) => p == rec ? $"{p.Label} · recommended for this PC" : p.Label;
+        var items = new List<EnginePresetItem> { new("off", "Off (don't change Engine.ini)", null) };
+        // a game with its own tested block keeps it as a choice
+        string tpl = _ini.TemplateFor(g, (CmbSetup.SelectedItem as ProfileVariant)?.File);
+        var gameLines = g.HasProfile ? EngineTweaksService.ReadSection(tpl, EngineTweaksService.Section) : new List<string>();
+        if (gameLines.Count > 0) items.Add(new("game", $"{g.Name}'s own settings (from its setup)", gameLines));
+        items.Add(new(rec.Id, Mark(rec), rec.Lines));
+        var other = rec == EngineTweaksService.HighEnd ? EngineTweaksService.AnyPc : EngineTweaksService.HighEnd;
+        items.Add(new(other.Id, Mark(other), other.Lines));
+
+        EnginePresetItem current;
+        if (!_engineOrigEnabled || _engineOrigLines.Count == 0) current = items[0];
+        else current = items.FirstOrDefault(i => i.Lines != null && EngineTweaksService.SameSettings(i.Lines, _engineOrigLines))
+                       ?? AddCustom(items);
+        CmbEnginePreset.ItemsSource = items;
+        CmbEnginePreset.SelectedItem = current;
+        TxtEngineLines.Text = string.Join(Environment.NewLine, _engineOrigLines.Count > 0 ? _engineOrigLines : (IEnumerable<string>)rec.Lines);
+        TxtEngineBad.Visibility = Visibility.Collapsed;
+        _engineLoading = false;
+        ShowEnginePresetInfo();
+    }
+
+    static EnginePresetItem AddCustom(List<EnginePresetItem> items)
+    {
+        var c = items.FirstOrDefault(i => i.Id == "custom");
+        if (c == null) { c = new("custom", "Custom (edited by you)", null); items.Add(c); }
+        return c;
+    }
+
+    void ShowEnginePresetInfo()
+    {
+        if (_game == null || CmbEnginePreset.SelectedItem is not EnginePresetItem item) return;
+        TxtEnginePresetInfo.Text = item.Id switch
+        {
+            "off" => "Glidepath leaves the game's Engine.ini as it is.",
+            "game" => "The engine settings tested for this game.",
+            "custom" => "Your own list of engine settings (below).",
+            "highend" => EngineTweaksService.HighEnd.Summary,
+            _ => EngineTweaksService.AnyPc.Summary,
+        };
+        if (item.Id == "highend" && !EngineTweaksService.IsHighEndPc(_hw))
+            TxtEnginePresetInfo.Text += $" This PC has {_hw.VramMB / 1024.0:F0} GB of video memory and {_hw.RamMB / 1024.0:F0} GB of RAM, so “Any PC” is the safer choice.";
+        var (folder, shown, found) = EngineTweaksService.FindConfigFolder(_game);
+        string useFolder = _engineOrigFolder.Length > 0 ? _engineOrigFolder : folder;
+        TxtEngineFolder.Text = item.Id == "off" ? ""
+            : _engineOrigFolder.Length > 0 ? $"Game's settings folder: {useFolder} (from glidepath.ini)"
+            : found ? $"Game's settings folder: {shown}"
+            : $"The game hasn't saved settings yet. Glidepath will use {shown}; if the settings don't take, start the game once and save here again.";
+    }
+
+    void EnginePreset_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_engineLoading || CmbEnginePreset.SelectedItem is not EnginePresetItem item) return;
+        if (item.Lines != null)
+        {
+            _engineLoading = true;
+            TxtEngineLines.Text = string.Join(Environment.NewLine, item.Lines);
+            TxtEngineBad.Visibility = Visibility.Collapsed;
+            _engineLoading = false;
+        }
+        ShowEnginePresetInfo();
+        UpdateSaveBar();
+    }
+
+    void EngineLines_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (_engineLoading || !IsLoaded) return;
+        var lines = EngineTweaksService.ParseText(TxtEngineLines.Text, out var bad);
+        TxtEngineBad.Text = bad.Count == 0 ? "" : $"Not a setting (left out): {string.Join(", ", bad.Take(3))}{(bad.Count > 3 ? " …" : "")}";
+        TxtEngineBad.Visibility = bad.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        var items = (List<EnginePresetItem>)CmbEnginePreset.ItemsSource;
+        var match = items.FirstOrDefault(i => i.Lines != null && EngineTweaksService.SameSettings(i.Lines, lines));
+        _engineLoading = true;
+        if (match != null) CmbEnginePreset.SelectedItem = match;
+        else
+        {
+            var custom = AddCustom(items);
+            CmbEnginePreset.ItemsSource = null;
+            CmbEnginePreset.ItemsSource = items;
+            CmbEnginePreset.SelectedItem = custom;
+        }
+        _engineLoading = false;
+        ShowEnginePresetInfo();
+        UpdateSaveBar();
+    }
+
+    (bool enabled, List<string> lines) EngineCurrent()
+    {
+        bool enabled = CmbEnginePreset.SelectedItem is EnginePresetItem { Id: not "off" };
+        return (enabled, EngineTweaksService.ParseText(TxtEngineLines.Text, out _));
+    }
+
+    bool EngineDirty
+    {
+        get
+        {
+            if (_game == null || EngineCard.Visibility != Visibility.Visible || CmbEnginePreset.SelectedItem == null) return false;
+            var (enabled, lines) = EngineCurrent();
+            if (enabled != _engineOrigEnabled) return true;
+            return enabled && !EngineTweaksService.SameSettings(lines, _engineOrigLines);
+        }
+    }
+
+    void SaveEngineCard()
+    {
+        if (!EngineDirty) return;
+        var (enabled, lines) = EngineCurrent();
+        var changes = new List<(string, string, string)> { ("UE", "Enabled", enabled ? "1" : "0") };
+        if (enabled && _engineOrigFolder.Length == 0)
+            changes.Add(("UE", "ConfigFolder", EngineTweaksService.FindConfigFolder(_game!).folder));
+        _ini.Write(_game!, changes);
+        if (enabled)
+            _ini.ReplaceSection(_game!, EngineTweaksService.Section,
+                new[] { "; Set in Glidepath Manager (Streaming and memory clean-up). One Unreal console variable per line;",
+                        "; the game writes them into its Engine.ini each time it starts." }.Concat(lines));
     }
 
     void BuildSettingGroups()
@@ -428,11 +597,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     void UpdateSaveBar()
     {
-        int dirty = _rows.Count(r => r.IsDirty);
+        int dirty = _rows.Count(r => r.IsDirty) + (EngineDirty ? 1 : 0);
         bool valid = _rows.All(r => r.IsValid);
         SaveBar.Visibility = dirty > 0 ? Visibility.Visible : Visibility.Collapsed;
         TxtSaveBar.Text = dirty == 1 ? "1 unsaved change" : $"{dirty} unsaved changes";
-        bool liveOnly = _rows.Where(r => r.IsDirty).All(r => r.Def.LiveReload);
+        bool liveOnly = !EngineDirty && _rows.Where(r => r.IsDirty).All(r => r.Def.LiveReload);
         TxtSaveBarSub.Text = !valid ? "Fix the highlighted value before saving."
             : _game?.IsInstalled != true ? "Saved into the game's folder; used once Glidepath is installed."
             : liveOnly ? "These apply right away, even while the game is running."
@@ -449,9 +618,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         try
         {
             var changes = _rows.Where(r => r.IsDirty).Select(r => (r.Def.Section, r.Def.Key, r.Value)).ToList();
-            _ini.Write(_game, changes);
+            if (changes.Count > 0) _ini.Write(_game, changes);
+            SaveEngineCard();
             var values = IniService.Read(IniService.IniPath(_game));
             foreach (var r in _rows) r.Reload(values.TryGetValue($"{r.Def.Section}:{r.Def.Key}", out var v) ? v : null);
+            LoadEngineCard(values, IniService.IniPath(_game));
             UpdateSaveBar();
             return true;
         }
@@ -466,7 +637,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     void Discard_Click(object sender, RoutedEventArgs e)
     {
         foreach (var r in _rows) r.Value = r.Original;
+        RevertEngineCard();
         BuildSettingGroups();
+        UpdateSaveBar();
+    }
+
+    void RevertEngineCard()
+    {
+        if (_game == null || EngineCard.Visibility != Visibility.Visible) return;
+        string iniPath = IniService.IniPath(_game);
+        string source = File.Exists(iniPath) ? iniPath : _ini.TemplateFor(_game, (CmbSetup.SelectedItem as ProfileVariant)?.File);
+        LoadEngineCard(IniService.Read(source), source);
     }
 
     void UseSetup_Click(object sender, RoutedEventArgs e)
@@ -666,20 +847,53 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (_game == null) return;
         var s = LogParserService.Parse(_game.BinDir);
-        bool has = s.HasLog && s.StatsWindows.Count > 0;
+        int stutterMs = int.TryParse(_rows.FirstOrDefault(r => r.Def.Key == "HitchMs")?.Original, out int h) ? h : 20;
+
+        // the newest recorded session (frame times), when there is one
+        _sessions = SessionService.List(_game);
+        foreach (var f in _sessions) f.Label = SessionService.Describe(f);
+        SessionData? newest = null;
+        FrameStats? fs = null;
+        if (_sessions.Count > 0)
+        {
+            try { newest = LoadSession(_sessions[0]); fs = SessionService.Compute(newest, stutterMs); }
+            catch { newest = null; }
+            if (fs != null && fs.Frames < 30) { newest = null; fs = null; }
+        }
+
+        bool hasLog = s.HasLog && s.StatsWindows.Count > 0;
+        bool has = hasLog || fs != null;
         NoSession.Visibility = has ? Visibility.Collapsed : Visibility.Visible;
         SessionPanel.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
-        TxtSessionWhen.Text = s.HasLog ? $"From the session that ended {s.LogTime:dddd d MMMM, HH:mm} · about {Math.Max(1, s.SessionSeconds / 60):F0} min played" : "";
-        if (!has) { GridHitches.ItemsSource = null; GridStats.ItemsSource = null; return; }
+        TxtSessionWhen.Text = fs != null ? $"From the session that started {newest!.File.Start:dddd d MMMM, HH:mm} · {fs.Seconds / 60:F0} min measured"
+            : s.HasLog ? $"From the session that ended {s.LogTime:dddd d MMMM, HH:mm} · about {Math.Max(1, s.SessionSeconds / 60):F0} min played" : "";
+        if (!has) { GridHitches.ItemsSource = null; GridStats.ItemsSource = null; FrameGraphView.SetData(null, stutterMs); return; }
+        FillWhy(s);
 
-        int stutterMs = int.TryParse(_rows.FirstOrDefault(r => r.Def.Key == "HitchMs")?.Original, out int h) ? h : 20;
-        KpiFps.Text = s.OverallAvgMs > 0 ? $"{1000.0 / s.OverallAvgMs:F0} FPS" : "–";
-        KpiFpsSub.Text = s.OverallAvgMs > 0 ? $"{s.OverallAvgMs:F1} ms per frame on average" : "";
-        KpiWorst.Text = $"{s.OverallWorstMs:F0} ms";
-        KpiWorstSub.Text = s.OverallWorstMs < 34 ? "Hard to notice" : s.OverallWorstMs < 100 ? "A small hitch" : "A clear hitch (often a loading screen)";
-        KpiHitches.Text = $"{s.TotalHitches:N0}";
-        double perMin = s.SessionSeconds > 0 ? s.TotalHitches / (s.SessionSeconds / 60.0) : 0;
-        KpiHitchesSub.Text = $"frames over {stutterMs} ms · {perMin:F1} per minute";
+        if (fs != null)
+        {
+            KpiFps.Text = $"{fs.AvgFps:F0} FPS";
+            KpiFpsSub.Text = $"{1000.0 / fs.AvgFps:F1} ms per frame on average";
+            KpiLow.Text = $"{fs.Low1Fps:F0} FPS";
+            KpiLowSub.Text = $"0.1% low {fs.Low01Fps:F0} FPS";
+            KpiWorst.Text = $"{fs.WorstMs:F0} ms";
+            KpiWorstSub.Text = (fs.WorstMs < 34 ? "Hard to notice" : fs.WorstMs < 100 ? "A small hitch" : "A clear hitch") +
+                               (fs.LoadingPauses > 0 ? $" · {fs.LoadingPauses} loading pause{(fs.LoadingPauses == 1 ? "" : "s")} left out" : "");
+            KpiHitches.Text = $"{fs.Stutters:N0}";
+            KpiHitchesSub.Text = $"frames over {stutterMs} ms · {fs.StuttersPerMin:F1} per minute";
+        }
+        else
+        {
+            KpiFps.Text = s.OverallAvgMs > 0 ? $"{1000.0 / s.OverallAvgMs:F0} FPS" : "–";
+            KpiFpsSub.Text = s.OverallAvgMs > 0 ? $"{s.OverallAvgMs:F1} ms per frame on average" : "";
+            KpiLow.Text = "–";
+            KpiLowSub.Text = "Recorded from Glidepath 0.6 on";
+            KpiWorst.Text = $"{s.OverallWorstMs:F0} ms";
+            KpiWorstSub.Text = s.OverallWorstMs < 34 ? "Hard to notice" : s.OverallWorstMs < 100 ? "A small hitch" : "A clear hitch (often a loading screen)";
+            KpiHitches.Text = $"{s.TotalHitches:N0}";
+            double perMin = s.SessionSeconds > 0 ? s.TotalHitches / (s.SessionSeconds / 60.0) : 0;
+            KpiHitchesSub.Text = $"frames over {stutterMs} ms · {perMin:F1} per minute";
+        }
         if (s.ShadersAsked > 0)
         {
             KpiShaders.Text = $"{100.0 * s.ShadersServed / s.ShadersAsked:F0}%";
@@ -687,8 +901,287 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         else { KpiShaders.Text = "–"; KpiShadersSub.Text = "The game didn't ask for any"; }
 
-        GridHitches.ItemsSource = s.TopHitches;
-        GridStats.ItemsSource = s.StatsWindows;
+        FrameGraphView.SetData(newest, stutterMs);
+        FrameGraphView.Visibility = newest != null ? Visibility.Visible : Visibility.Collapsed;
+        TxtGraphNote.Text = newest != null ? "Lower is smoother. Point at the graph to read the values."
+            : "No frame times for this session. They're recorded from Glidepath 0.6 on (Record frame times, in Logging and troubleshooting).";
+
+        GridHitches.ItemsSource = hasLog ? s.TopHitches : null;
+        GridStats.ItemsSource = hasLog ? s.StatsWindows : null;
+        FillCompare(stutterMs);
+    }
+
+    // ------------------------------------------------------------------ why it stuttered
+
+    Dictionary<string, string> CurrentIniValues()
+    {
+        var g = _game!;
+        string iniPath = IniService.IniPath(g);
+        return IniService.Read(File.Exists(iniPath) ? iniPath : _ini.TemplateFor(g, (CmbSetup.SelectedItem as ProfileVariant)?.File));
+    }
+
+    void FillWhy(LogSummary log)
+    {
+        var report = StutterAnalysisService.Analyze(_game!, log, CurrentIniValues(), _hw);
+        WhyCard.Visibility = report.HasData ? Visibility.Visible : Visibility.Collapsed;
+        if (!report.HasData) { ListWhy.ItemsSource = null; return; }
+        TxtWhyHeadline.Text = report.Headline;
+        TxtWhySummary.Text = report.Summary;
+        TxtWhySummary.Visibility = report.Summary.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ListWhy.ItemsSource = report.Groups;
+    }
+
+    void ApplyWhy_Click(object sender, RoutedEventArgs e)
+    {
+        if (_game == null || (sender as FrameworkElement)?.Tag is not StutterGroup grp || grp.Changes.Count == 0) return;
+        int n = ApplyChanges(grp.Changes);
+        if (n < 0) return;
+        ShowToast(n == 0 ? "Those settings were already set." : $"Saved. {grp.Changes.Count} setting{(grp.Changes.Count == 1 ? "" : "s")} changed; start the game again to use {(grp.Changes.Count == 1 ? "it" : "them")}.");
+        RefreshSession();
+    }
+
+    /// <summary>Sets the given settings and saves. Returns how many were changed, or -1 when saving failed.</summary>
+    int ApplyChanges(IEnumerable<SettingChange> changes)
+    {
+        int n = 0;
+        foreach (var c in changes)
+        {
+            var row = _rows.FirstOrDefault(r => r.Def.Section.Equals(c.Section, StringComparison.OrdinalIgnoreCase) && r.Def.Key.Equals(c.Key, StringComparison.OrdinalIgnoreCase));
+            if (row == null || row.Value == c.Value) continue;
+            row.Value = c.Value;
+            n++;
+        }
+        BuildSettingGroups();
+        if (!SaveSettings()) return -1;
+        return n;
+    }
+
+    // ------------------------------------------------------------------ one-click optimize
+
+    private (string Path, string? Text)? _optimizeBackup;
+
+    void Optimize_Click(object sender, RoutedEventArgs e)
+    {
+        if (_game == null) return;
+        var g = _game;
+        if (!g.IsInstalled) { ShowToast("Install Glidepath in this game first.", error: true); return; }
+        if (_rows.Any(r => r.IsDirty) || EngineDirty)
+        {
+            if (MessageBox.Show(this, "You have unsaved changes. Optimizing saves them together with its own changes.\n\nGo on?", "Optimize",
+                                MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+        }
+        var ini = CurrentIniValues();
+        var log = LogParserService.Parse(g.BinDir);
+        var report = StutterAnalysisService.Analyze(g, log, ini, _hw);
+        var plan = OptimizerService.Plan(g, _hw, ini, report, log);
+
+        string iniPath = IniService.IniPath(g);
+        _optimizeBackup = (iniPath, File.Exists(iniPath) ? File.ReadAllText(iniPath) : null);
+
+        var lines = plan.Changes.Select(c => c.Line).ToList();
+        if (plan.EnginePreset != null && EngineCard.Visibility != Visibility.Visible)
+        {
+            // Detected as Unreal Engine from its session log even if its folder layout wasn't recognized earlier
+            var (folder, _, _) = EngineTweaksService.FindConfigFolder(g);
+            string useFolder = ini.TryGetValue("UE:ConfigFolder", out var cf) && !string.IsNullOrWhiteSpace(cf) ? cf.Trim() : folder;
+            _ini.Write(g, new[] { ("UE", "Enabled", "1"), ("UE", "ConfigFolder", useFolder) });
+            _ini.ReplaceSection(g, EngineTweaksService.Section, plan.EnginePreset.Lines);
+            lines.Add($"• Streaming and memory clean-up: {plan.EnginePreset.Label} ({plan.EngineReason})");
+        }
+        else if (plan.EnginePreset != null && EngineCard.Visibility == Visibility.Visible && CmbEnginePreset.ItemsSource is List<EnginePresetItem> items)
+        {
+            // a game with its own tested engine settings gets those; others the set for this PC
+            var pick = items.FirstOrDefault(i => i.Id == "game") ?? items.FirstOrDefault(i => i.Id == plan.EnginePreset.Id);
+            if (pick != null)
+            {
+                CmbEnginePreset.SelectedItem = pick;
+                lines.Add(pick.Id == "game" ? "• Streaming and memory clean-up: this game's own tested settings"
+                                            : $"• Streaming and memory clean-up: {plan.EnginePreset.Label} ({plan.EngineReason})");
+            }
+        }
+        int n = plan.Changes.Count == 0 && !EngineDirty ? 0 : ApplyChanges(plan.Changes);
+        if (n < 0) { _optimizeBackup = null; return; }
+
+        string basis = $"Based on this PC ({_hw.GpuName}{(_hw.VramMB > 0 ? $", {_hw.VramMB / 1024.0:F0} GB" : "")}; {_hw.RamMB / 1024.0:F0} GB of memory)" +
+                       (plan.UsedSession ? $" and the last session ({log.StatsWindows.Count * 0.5:F0} min, {log.AllHitches.Count} hitches looked at)." : ".");
+        bool changed = lines.Count > 0;
+        TxtOptimizeTitle.Text = changed ? $"Optimized: {lines.Count} change{(lines.Count == 1 ? "" : "s")} saved" : "Already optimized: nothing to change";
+        TxtOptimizeBasis.Text = basis + (changed ? " Start the game again to use them." : "");
+        TxtOptimizeChanges.Text = string.Join(Environment.NewLine, lines);
+        TxtOptimizeChanges.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
+        TxtOptimizeTips.Text = string.Join(Environment.NewLine, plan.Tips);
+        TxtOptimizeTips.Visibility = plan.Tips.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        BtnOptimizeUndo.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
+        if (!changed) _optimizeBackup = null;
+        OptimizeCard.Visibility = Visibility.Visible;
+        TabSettings.IsSelected = true;
+    }
+
+    void OptimizeUndo_Click(object sender, RoutedEventArgs e)
+    {
+        if (_game == null || _optimizeBackup is not { } b) return;
+        try
+        {
+            if (b.Text == null) { if (File.Exists(b.Path)) File.Delete(b.Path); }
+            else File.WriteAllText(b.Path, b.Text, new System.Text.UTF8Encoding(false));
+        }
+        catch (Exception ex) { ShowError("Couldn't undo: " + ex.Message); return; }
+        _optimizeBackup = null;
+        OptimizeCard.Visibility = Visibility.Collapsed;
+        LoadSettings();
+        ShowToast("The settings are back to how they were.");
+    }
+
+    void OptimizeClose_Click(object sender, RoutedEventArgs e) { OptimizeCard.Visibility = Visibility.Collapsed; _optimizeBackup = null; }
+
+    // ------------------------------------------------------------------ sessions: compare and report
+
+    private List<SessionFile> _sessions = new();
+    private readonly Dictionary<string, (long bytes, SessionData data)> _sessionCache = new(StringComparer.OrdinalIgnoreCase);
+    private bool _compareLoading;
+
+    SessionData LoadSession(SessionFile f)
+    {
+        if (_sessionCache.TryGetValue(f.FramesPath, out var c) && c.bytes == f.Bytes) return c.data;
+        var d = SessionService.Load(f);
+        _sessionCache[f.FramesPath] = (f.Bytes, d);
+        return d;
+    }
+
+    int StutterLimit() => int.TryParse(_rows.FirstOrDefault(r => r.Def.Key == "HitchMs")?.Original, out int h) ? h : 20;
+
+    void FillCompare(int stutterMs)
+    {
+        _compareLoading = true;
+        CmbSessionA.ItemsSource = _sessions.ToList();
+        CmbSessionB.ItemsSource = _sessions.ToList();
+        CmbSessionA.SelectedIndex = _sessions.Count > 1 ? 1 : -1;
+        CmbSessionB.SelectedIndex = _sessions.Count > 0 ? 0 : -1;
+        _compareLoading = false;
+        CompareCard.Visibility = _sessions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        RunCompare(stutterMs);
+    }
+
+    void CompareSession_Changed(object sender, SelectionChangedEventArgs e) { if (!_compareLoading) RunCompare(StutterLimit()); }
+
+    void RunCompare(int stutterMs)
+    {
+        ListCompare.ItemsSource = null; ListDiff.ItemsSource = null;
+        TxtDiffTitle.Visibility = Visibility.Collapsed;
+        FixAbPanel.Visibility = Visibility.Collapsed;
+        TxtCompareVerdict.Text = _sessions.Count < 2 ? "Play another session to compare it with this one." : "";
+
+        if (CmbSessionA.SelectedItem is SessionFile fa && CmbSessionB.SelectedItem is SessionFile fb)
+        {
+            if (fa == fb) TxtCompareVerdict.Text = "Pick two different sessions.";
+            else
+            {
+                try
+                {
+                    var a = SessionService.Compute(LoadSession(fa), stutterMs);
+                    var b = SessionService.Compute(LoadSession(fb), stutterMs);
+                    var rows = SessionService.Compare(a, b);
+                    ListCompare.ItemsSource = rows;
+                    TxtCompareVerdict.Text = Verdict(rows, "Session B");
+                    var diff = SessionService.SettingsDiff(fa.IniPath, fb.IniPath);
+                    TxtDiffTitle.Visibility = Visibility.Visible;
+                    ListDiff.ItemsSource = diff.Count > 0 ? diff : new List<string> { "None: both sessions started with the same settings (in-game key presses aside)." };
+                }
+                catch (Exception ex) { TxtCompareVerdict.Text = "Couldn't read a session: " + ex.Message; }
+            }
+        }
+
+        // inside the newest session: traversal fix on vs off (switched with the in-game key)
+        if (CmbSessionB.SelectedItem is SessionFile fs)
+        {
+            try
+            {
+                var d = LoadSession(fs);
+                if (d.HasFixOff)
+                {
+                    var on = SessionService.Compute(d, stutterMs, i => (d.Flags[i] & 1) != 0);
+                    var off = SessionService.Compute(d, stutterMs, i => (d.Flags[i] & 1) == 0);
+                    FixAbPanel.Visibility = Visibility.Visible;
+                    if (on.Seconds < 20 || off.Seconds < 20)
+                    {
+                        ListFixAb.ItemsSource = null;
+                        TxtFixAbVerdict.Text = $"The fix was on for {on.Seconds:F0} s and off for {off.Seconds:F0} s in session B. Play at least 20 s each way for a comparison.";
+                    }
+                    else
+                    {
+                        var rows = SessionService.Compare(off, on);
+                        ListFixAb.ItemsSource = rows;
+                        TxtFixAbVerdict.Text = "First column: fix off · second: fix on. " + Verdict(rows, "With the fix on, it");
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    static string Verdict(List<CompareRow> rows, string subject)
+    {
+        int better = rows.Count(r => r.Better > 0), worse = rows.Count(r => r.Better < 0);
+        var lows = rows.Where(r => r.Metric.Contains("low") || r.Metric.StartsWith("Stutters")).ToList();
+        bool smoother = lows.Count(r => r.Better > 0) > lows.Count(r => r.Better < 0);
+        bool rougher = lows.Count(r => r.Better < 0) > lows.Count(r => r.Better > 0);
+        return better == 0 && worse == 0 ? $"{subject} ran about the same."
+             : smoother && worse == 0 ? $"{subject} ran smoother."
+             : smoother ? $"{subject} ran smoother overall, with some numbers worse."
+             : rougher ? $"{subject} ran less smoothly."
+             : $"{subject}: mixed results.";
+    }
+
+    void ExportReport_Click(object sender, RoutedEventArgs e)
+    {
+        if (_game == null) return;
+        var dlg = new SaveFileDialog
+        {
+            Title = "Save a report for a bug report",
+            Filter = "Zip file|*.zip",
+            FileName = $"Glidepath report - {string.Concat(_game.Name.Split(Path.GetInvalidFileNameChars()))} - {DateTime.Now:yyyy-MM-dd HHmm}.zip",
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            SessionService.ExportReport(_game, _hw, dlg.FileName, ReportSummary());
+            ShowToast("Report saved. Attach it to your bug report or GitHub issue.");
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{dlg.FileName}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex) { ShowError("Couldn't save the report: " + ex.Message); }
+    }
+
+    string ReportSummary()
+    {
+        var g = _game!;
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"Glidepath report - Glidepath Manager {UpdateService.CurrentVersion}, made {DateTime.Now:yyyy-MM-dd HH:mm}");
+        sb.AppendLine();
+        sb.AppendLine($"Game:        {g.Name} ({g.Store}{(g.SteamAppId is int id ? $", Steam app {id}" : "")})");
+        sb.AppendLine($"Program:     {g.ExeName}");
+        sb.AppendLine($"Engine:      {g.EngineText} · {g.ApiText}{(g.HasAntiCheat ? " · anti-cheat: " + g.AntiCheat : "")}");
+        sb.AppendLine($"Glidepath:   {(g.IsInstalled ? "v" + g.InstalledVersion + " as " + g.ProxyDll : "not installed")}");
+        sb.AppendLine($"GPU:         {_hw.GpuName} ({_hw.VramMB / 1024.0:F0} GB), driver {_hw.DriverVersion}");
+        sb.AppendLine($"CPU:         {_hw.CpuName}, {_hw.LogicalProcessors} threads{(_hw.IsDualCcdX3D ? $", two dies (L3 {_hw.BigL3MB} + {_hw.SmallL3MB} MB)" : "")}");
+        sb.AppendLine($"RAM:         {_hw.RamMB / 1024.0:F0} GB");
+        sb.AppendLine($"Windows:     {Environment.OSVersion.VersionString}");
+        sb.AppendLine();
+        int stutterMs = StutterLimit();
+        foreach (var f in _sessions.Take(5))
+        {
+            try
+            {
+                var st = SessionService.Compute(LoadSession(f), stutterMs);
+                sb.AppendLine($"Session {f.Start:yyyy-MM-dd HH:mm}: {st.Seconds / 60:F1} min, avg {st.AvgFps:F0} fps, 1% low {st.Low1Fps:F0}, 0.1% low {st.Low01Fps:F0}, " +
+                              $"worst {st.WorstMs:F0} ms, {st.Stutters} stutters over {stutterMs} ms ({st.StuttersPerMin:F1}/min), {st.LoadingPauses} loading pauses");
+            }
+            catch { }
+        }
+        sb.AppendLine();
+        sb.AppendLine("PC check:");
+        foreach (var c in SystemCheckService.Run(_hw)) sb.AppendLine($"  [{c.State}] {c.Title}: {c.Status}");
+        return sb.ToString();
     }
 
     // ------------------------------------------------------------------ shaders
@@ -711,6 +1204,38 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             TxtPrepare.Text = !tool ? "The shader preparer (glidepath-precompile.exe) isn't next to this app."
                 : !g.HasPipelinesFile ? "Play the game once with Glidepath installed first." : "";
     }
+
+    // ------------------------------------------------------------------ graphics driver updated
+
+    void CheckDriverChange()
+    {
+        string now = _hw.DriverVersion;
+        if (string.IsNullOrEmpty(now) || now == "unknown") return;
+        string before = _settings.Current.LastDriverVersion;
+        if (!string.Equals(before, now, StringComparison.OrdinalIgnoreCase))
+        {
+            _settings.Current.LastDriverVersion = now;
+            try { _settings.Save(); } catch { }
+        }
+        if (before.Length == 0 || string.Equals(before, now, StringComparison.OrdinalIgnoreCase)) return;
+        int n = _games.Count(g => g.HasPipelinesFile && g.NeedsRebake);
+        if (n == 0 || !File.Exists(_paths.PrecompileExe)) return;
+        TxtDriverTitle.Text = $"Graphics driver updated ({before} → {now})";
+        TxtDriverBody.Text = $"The update emptied the driver's shader cache. Prepare the recorded shaders again so the first session of {(n == 1 ? "this game" : $"these {n} games")} doesn't stutter. It takes a few minutes and doesn't start any game.";
+        BtnDriverPrepare.Content = n == 1 ? "Prepare 1 game" : $"Prepare {n} games";
+        DriverBanner.Visibility = Visibility.Visible;
+    }
+
+    async void DriverPrepare_Click(object sender, RoutedEventArgs e)
+    {
+        DriverBanner.Visibility = Visibility.Collapsed;
+        var list = _games.Where(g => g.HasPipelinesFile && g.NeedsRebake).ToList();
+        foreach (var g in _games.Where(x => x.HasPipelinesFile)) g.SelectedForBatch = g.NeedsRebake;
+        NavShaders.IsChecked = true;
+        if (list.Count > 0) await PrepareAsync(list, single: false);
+    }
+
+    void DriverLater_Click(object sender, RoutedEventArgs e) => DriverBanner.Visibility = Visibility.Collapsed;
 
     async void Prepare_Click(object sender, RoutedEventArgs e)
     {
@@ -896,7 +1421,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         Grid.SetColumn(SettingsRight, two ? 2 : 0);
         Grid.SetRow(SettingsRight, two ? 0 : 1);
 
-        StatGrid.Columns = w >= 1050 ? 4 : w >= 600 ? 2 : 1;
+        StatGrid.Columns = w >= 1250 ? 5 : w >= 900 ? 3 : w >= 600 ? 2 : 1;
         ShaderStatGrid.Columns = w >= 980 ? 3 : 1;
     }
 

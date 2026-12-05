@@ -27,7 +27,7 @@ public class ScannedGame
 public class ExeFacts
 {
     /// <summary>Bumped when the detection rules change, so older cached answers are read again.</summary>
-    public const int CurrentRules = 2;
+    public const int CurrentRules = 3;   // 3: Unreal games whose exe sits outside <Project>\Binaries\Win64 (Phantom Blade Zero)
     public int Rules { get; set; }
     public long Size { get; set; }
     public long Ticks { get; set; }
@@ -389,6 +389,7 @@ public class ScanService
                 if (File.Exists(local)) gfx.UnionWith(PeImports.Read(local));
             }
         bool shipping = fi.Name.Contains("-Shipping", StringComparison.OrdinalIgnoreCase);
+        bool ueLayout = shipping || EngineTweaksService.FindUeRootAndProject(dir) != null;
         bool unity = File.Exists(Path.Combine(dir, "UnityPlayer.dll"));
         bool re = Directory.EnumerateFiles(dir, "re_chunk_000.pak*").Any();
         bool d3d12Import = gfx.Contains("d3d12.dll"), d3d11Import = gfx.Contains("d3d11.dll");
@@ -404,12 +405,12 @@ public class ScanService
             Encoding.ASCII.GetBytes("D3D12CreateDevice"), Encoding.ASCII.GetBytes("d3d12.dll"),
             Encoding.Unicode.GetBytes("d3d12.dll"), Encoding.Unicode.GetBytes("D3D12.dll"),
         };
-        if (shipping) want.Add(nanite);
+        if (ueLayout) want.Add(nanite);
         if (!d3d12Import && !agility && !unity) want.AddRange(d3d12Strings);
         var hits = want.Count > 0 ? Contains(fi.FullName, want) : new HashSet<int>();
         bool d3d12String = want.Select((w, i) => (w, i)).Any(x => !ReferenceEquals(x.w, nanite) && hits.Contains(x.i));
 
-        if (shipping)
+        if (ueLayout)
         {
             facts.Engine = hits.Contains(want.IndexOf(nanite)) ? "UE5" : "UE4";
             facts.Api = facts.Engine == "UE5" ? "D3D12" : d3d12Import || d3d12String ? "D3D11or12" : "D3D11";

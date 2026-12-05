@@ -11,3 +11,22 @@ public class InverseBoolToVisConverter : IValueConverter
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
         value is Visibility v && v != Visibility.Visible;
 }
+
+/// <summary>Compare rows: 1 = better (green), -1 = worse (red), 0 = about the same (gray).</summary>
+public class BetterBrushConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    {
+        string key = value is int i ? i > 0 ? "SystemFillColorSuccessBrush" : i < 0 ? "SystemFillColorCriticalBrush" : "TextFillColorSecondaryBrush"
+                                    : "TextFillColorSecondaryBrush";
+        return Application.Current.TryFindResource(key) ?? System.Windows.Media.Brushes.Gray;
+    }
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) => throw new NotSupportedException();
+}
+
+public class NullToCollapsedConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+        value == null || value is string { Length: 0 } ? Visibility.Collapsed : Visibility.Visible;
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) => throw new NotSupportedException();
+}

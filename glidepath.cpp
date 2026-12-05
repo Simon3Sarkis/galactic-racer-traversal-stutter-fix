@@ -123,7 +123,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.5.7";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.6.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -174,10 +174,14 @@ struct Config
     int  reflex = 1;   // GLIDEPATH: 1 = leave NVIDIA Reflex to the game (DLSS frame generation needs it)
     int  dataReadMBs = 0;
     int  maxFps = 0;
+    int  autoCap = 0;      // GLIDEPATH 0.6: [FrameRate] AutoCap - cap just under the screen's refresh rate when MaxFps = 0
+    int  timerRes = 1;     // GLIDEPATH 0.6: [FrameRate] TimerResolution - 0.5 ms timer for the game (read at launch)
+    int  frameTimes = 1;   // GLIDEPATH 0.6: [Advanced] FrameTimes - the session recorder (read at launch)
     int  raiseDirectQueue = 0;
     int  subGpuTextures   = 0;
     int  subZeroedUavTex  = 0;   // GLIDEPATH: [Fix] ZeroedGpuWrittenTextures - zero-filled GPU-written textures into the ZEROED pool
     int  subZeroed        = 0;   // GLIDEPATH: [Fix] SuballocateZeroed (read at launch) - zero-filled requests get their own pool
+    int  subNotResident   = 0;   // GLIDEPATH: [Fix] SuballocateNotResident (read at launch) - also pool CREATE_NOT_RESIDENT (0x800) requests into resident blocks
     int  raiseCopyQueue = 1;
     int  crashInfo = 1;
     int  fakeVramMB = 0;   // [Advanced] FakeVramMB: testing - leave the game about this much of the card (FillVram)
@@ -406,6 +410,13 @@ static const char* DEFAULT_INI =
 "; hold no earlier resource's leftovers. 1 = on, 0 = off (default)\n"
 "ZeroedGpuWrittenTextures = 0\n"
 "\n"
+"; (read at launch) Also pool resources created with the not-resident flag\n"
+"; (D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, 0x800 - used heavily by Northlight\n"
+"; games like Control / Alan Wake 2). Pooled resources stay resident in\n"
+"; Glidepath's blocks and MakeResident/Evict calls on them are skipped.\n"
+"; 1 = on, 0 = off (default)\n"
+"SuballocateNotResident = 0\n"
+"\n"
 "; (read at launch) The large blocks in graphics memory: their size (MB,\n"
 "; 16-256), how many are made when the game starts (0-16), and the most they\n"
 "; may total - both GPU pools together (MB, 256-16384; 0 = automatic: 30% of\n"
@@ -477,6 +488,8 @@ static const char* DEFAULT_INI =
 "SampleHz = 1000\n"
 "\n"
 "; (read at launch) The threads to look at, by the start of their name.\n"
+"; auto = the thread that presents frames plus the busiest threads (for games\n"
+"; whose threads aren't named like Unreal's).\n"
 "Threads = GameThread,RenderThread,RHIThread\n";
 #endif
 
@@ -494,6 +507,9 @@ static void ReadKeys(Config& c, const Config& fb, const char* ini, const char* f
     c.suballocate   = GetPrivateProfileIntA(fix, KEY_SUBALLOCATE, fb.suballocate, ini) ? 1 : 0;
     c.reflex        = GetPrivateProfileIntA(rfx, "Reflex", fb.reflex, ini) ? 1 : 0;
     c.maxFps        = GetPrivateProfileIntA(fps, "MaxFps", fb.maxFps, ini);
+    c.autoCap       = GetPrivateProfileIntA(fps, "AutoCap", fb.autoCap, ini) ? 1 : 0;
+    c.timerRes      = GetPrivateProfileIntA(fps, "TimerResolution", fb.timerRes, ini) ? 1 : 0;
+    c.frameTimes    = GetPrivateProfileIntA(adv, "FrameTimes", fb.frameTimes, ini) ? 1 : 0;
     c.dataReadMBs   = GetPrivateProfileIntA(adv, "DataReadMBs", fb.dataReadMBs, ini);
     GetPrivateProfileStringA(fix, "ToggleKey", fb.toggleKey, c.toggleKey, sizeof(c.toggleKey), ini);
     c.blockMB       = GetPrivateProfileIntA(fix, "BlockMB", fb.blockMB, ini);
@@ -557,6 +573,7 @@ static void ReadKeys(Config& c, const Config& fb, const char* ini, const char* f
     c.subGpuTextures   = GetPrivateProfileIntA(adv, "SuballocateGpuWrittenTextures", fb.subGpuTextures, ini) ? 1 : 0;
     c.subZeroed        = GetPrivateProfileIntA(fix, "SuballocateZeroed", fb.subZeroed, ini) ? 1 : 0;
     c.subZeroedUavTex  = GetPrivateProfileIntA(fix, "ZeroedGpuWrittenTextures", fb.subZeroedUavTex, ini) ? 1 : 0;
+    c.subNotResident   = GetPrivateProfileIntA(fix, "SuballocateNotResident", fb.subNotResident, ini) ? 1 : 0;
     c.raiseCopyQueue   = GetPrivateProfileIntA(fix, "RaiseCopyQueue", fb.raiseCopyQueue, ini) ? 1 : 0;
     c.crashInfo        = GetPrivateProfileIntA(adv, "CrashInfo", fb.crashInfo, ini);
     c.fakeVramMB       = GetPrivateProfileIntA(adv, "FakeVramMB", fb.fakeVramMB, ini);
@@ -1106,6 +1123,16 @@ static PFN_ENQ  o_Enqueue;
 void SamplerSetLog(void (*fn)(const char*, ...));
 void SamplerInit(const char* ini, const char* dir);
 void SamplerOnHitch(LONGLONG frameEnd, LONGLONG frameTicks, double atMs);
+void SamplerNoteFrameThread();
+// GLIDEPATH 0.6: timer resolution, AutoCap's refresh rate, the session recorder (pacing.cpp)
+void PacingSetLog(void (*fn)(const char*, ...));
+void PacingInit(const char* ini, const char* dir, int timerResolution, int frameTimes);
+void PacingOnFrame(double ms, bool fixOn, bool limited);
+void PacingMark();
+void PacingWindowLows(char* out, size_t n);
+void PacingTick(bool autoCapWanted);
+void PacingNoteWindow(HWND w);
+int  PacingAutoFps();
 void UeConSetLog(void (*fn)(const char*, ...));   // uecon.cpp (experimental)
 void UeConInit(const char* ini);
 void InputSetLog(void (*fn)(const char*, ...));   // input.cpp: controller recorder/replayer (test automation)
@@ -1421,6 +1448,7 @@ struct SubState
     volatile LONG  live = 0, made = 0, fellBack = 0, heapFails = 0, capped = 0;
     volatile LONG  budgetHeld = 0, givenBack = 0;   // growth held at the memory budget; empty blocks handed back
     volatile LONG  priorityMoved = 0;               // residency priorities asked for pooled resources, set on their blocks
+    volatile LONG  residencySkipped = 0;            // MakeResident/Evict/Enqueue calls on pooled resources skipped (already resident)
     // per STATS window: the priorities the game asked for pooled resources (minimum, low, normal, high, maximum),
     // for the rest, and how often a block's heap priority changed
     volatile LONG  prioAsked[5] = {}, prioOthers = 0, prioChanged = 0;
@@ -1901,7 +1929,14 @@ static void SubGiveBack(SubPool& p)
     bool zeroed = SubIsZeroed(&p);
     // 0.4.4: blocks empty for 10 s go back too, all but one spare - the pools no longer stay at
     // their largest size after a big area
-    LONGLONG now = Now(), idleTicks = 10 * g_qpcFreq;
+    // Upload pools (system memory) wait a minute and keep half their largest size as spares: on
+    // Control Resonant giving one back after 10 s and making it again later cost a 42 ms frame,
+    // while system memory is rarely short. Video memory pools keep the 10 s rule.
+    bool host = p.type != D3D12_HEAP_TYPE_DEFAULT;
+    static volatile LONG peak[POOL_COUNT];
+    LONG& pk = (LONG&)peak[&p - g_sub.pools];
+    if (p.count > pk) pk = p.count;
+    LONGLONG now = Now(), idleTicks = (host ? 60 : 10) * g_qpcFreq;
     int idleOld = 0, emptyNow = 0;
     AcquireSRWLockExclusive(&g_sub.lock);
     for (LONG i = 0; i < p.count; ++i)
@@ -1916,6 +1951,7 @@ static void SubGiveBack(SubPool& p)
     ReleaseSRWLockExclusive(&g_sub.lock);
     LONG64 targetFree = SubTargetFreePages(p);
     int keepEmpty = (&p == &g_sub.pools[POOL_ZEROED]) ? 2 : 1;
+    if (host && pk / 2 > keepEmpty) keepEmpty = pk / 2;
     int idleGive = (emptyNow > keepEmpty) ? (idleOld < emptyNow - keepEmpty ? idleOld : emptyNow - keepEmpty) : 0;
     if (!off && !tight && !zeroed && !idleGive) return;
     ID3D12Heap* heaps[SUB_MAX_BLOCKS];
@@ -1957,7 +1993,7 @@ static void SubGiveBack(SubPool& p)
     char vram[160];
     VramText(vram, sizeof(vram));
     Log2("SUB: %s gave back %d empty block%s (%llu MB, %s) | %s", p.name, n, n == 1 ? "" : "s",
-        (unsigned long long)(n * (p.blockBytes >> 20)), off ? "the fix is off" : tight ? "near the memory budget" : "empty for 10 s", vram);
+        (unsigned long long)(n * (p.blockBytes >> 20)), off ? "the fix is off" : tight ? "near the memory budget" : host ? "empty for 60 s" : "empty for 10 s", vram);
 }
 
 // Blocks whose wanted priority changed since it was set (resources freed): set
@@ -2235,6 +2271,9 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
                             UINT64& bytes)
 {
     if (!g_sub.on || !g_sub.tierOk || !pp || !hp || !rd) return NULL;
+    // GLIDEPATH: [Fix] SuballocateNotResident - strip CREATE_NOT_RESIDENT (0x800) so engines like
+    // Northlight can be pooled into Glidepath's already-resident blocks; residency hooks skip pooled resources.
+    if (g_cfg.subNotResident) hf &= ~D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT;
     // GLIDEPATH 0.4: [Fix] SuballocateRenderTargets - render targets and depth buffers are
     // placed in the DEFAULT pool too; the mod then does the initialization (DiscardResource)
     // Direct3D asks of a placed one before its first use (RtInit below)
@@ -2267,7 +2306,19 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
     switch (hp->Type)
     {
     case D3D12_HEAP_TYPE_DEFAULT:
-        if ((rd->Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !rt) SKIP(SK_RTDS);
+        if ((rd->Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !rt)
+        {
+            static volatile LONG seenRtds[8]; static volatile LONG nSeenRtds;
+            LONG key = ((LONG)rd->Dimension << 24) | (LONG)(rd->Flags & 0xFFFFFF);
+            bool known = false;
+            for (LONG i = 0; i < nSeenRtds && i < 8; ++i) if (seenRtds[i] == key) known = true;
+            if (!known && nSeenRtds < 8)
+            {
+                LONG i = InterlockedIncrement(&nSeenRtds) - 1;
+                if (i < 8) { seenRtds[i] = key; Log2("SUB: DEFAULT resource flags 0x%X (dim %d) left with the game - first seen", (unsigned)rd->Flags, (int)rd->Dimension); }
+            }
+            SKIP(SK_RTDS);
+        }
         if (!rt && (rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             !g_cfg.subGpuTextures && !(wantZero && g_cfg.subZeroedUavTex))   // GLIDEPATH: fresh zero pages hold no leftovers
             SKIP(SK_UAVTEX);
@@ -2277,9 +2328,27 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
         break;
     case D3D12_HEAP_TYPE_UPLOAD:
     case D3D12_HEAP_TYPE_READBACK:
-        if (rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rd->Flags) SKIP(SK_HOSTKIND);
+    {
+        // Buffers with DENY_SHADER_RESOURCE (0x8) only say no shader reads them, which a CPU-visible
+        // buffer never needs: Northlight's UPLOAD streaming bursts and the READBACK buffers it makes
+        // during play (each a committed create that waited on the paging queue, up to 12 ms seen)
+        D3D12_RESOURCE_FLAGS okHost = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        if (rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || (rd->Flags & ~okHost))
+        {
+            static volatile LONG seenHost[8]; static volatile LONG nSeenHost;
+            LONG key = ((LONG)hp->Type << 28) | ((LONG)rd->Dimension << 24) | (LONG)(rd->Flags & 0xFFFFFF);
+            bool known = false;
+            for (LONG i = 0; i < nSeenHost && i < 8; ++i) if (seenHost[i] == key) known = true;
+            if (!known && nSeenHost < 8)
+            {
+                LONG i = InterlockedIncrement(&nSeenHost) - 1;
+                if (i < 8) { seenHost[i] = key; Log2("SUB: CPU-visible resource left with the game (heap type %d, dim %d, flags 0x%X) - first seen", (int)hp->Type, (int)rd->Dimension, (unsigned)rd->Flags); }
+            }
+            SKIP(SK_HOSTKIND);
+        }
         p = &g_sub.pools[hp->Type == D3D12_HEAP_TYPE_UPLOAD ? (wantZero ? POOL_ZUPLOAD : POOL_UPLOAD) : POOL_READBACK];
         break;
+    }
     default:
         SKIP(SK_HEAPTYPE);   // CUSTOM, GPU_UPLOAD: left as the game made them
     }
@@ -2600,12 +2669,17 @@ static bool PtPooled(ID3D12Pageable* o)
 static ID3D12Pageable* const* PtResidency(UINT& n, ID3D12Pageable* const* objs, ID3D12Pageable**& keep)
 {
     keep = NULL;
-    if (!g_pt.v || !objs) return objs;
+    if (!objs || !n || (!g_sub.made && !g_pt.v)) return objs;
     UINT pooled = 0;
     for (UINT i = 0; i < n; ++i) if (PtPooled(objs[i])) ++pooled;
     if (!pooled) return objs;
-    InterlockedAdd(&g_pt.residencyPooled, (LONG)pooled);
-    if (!g_pt.v->skipResidency || !(keep = (ID3D12Pageable**)malloc(n * sizeof(*keep)))) return objs;
+    if (g_pt.v) InterlockedAdd(&g_pt.residencyPooled, (LONG)pooled);
+    // D3D12 forbids MakeResident / Evict / EnqueueMakeResident on placed resources, and Glidepath's
+    // pool blocks are already resident. Always filter pooled resources out except in a PoolTest run
+    // that explicitly leaves skipResidency off.
+    if (g_pt.v && !g_pt.v->skipResidency) return objs;
+    InterlockedAdd(&g_sub.residencySkipped, (LONG)pooled);
+    if (!(keep = (ID3D12Pageable**)malloc(n * sizeof(*keep)))) return objs;
     UINT k = 0;
     for (UINT i = 0; i < n; ++i)
         if (!PtPooled(objs[i])) keep[k++] = objs[i];
@@ -2634,6 +2708,42 @@ static HRESULT STDMETHODCALLTYPE h_Evict(ID3D12Device* d, UINT n, ID3D12Pageable
     Finish(s, K_EVICT, hr, 0, NULL, 0, NULL, n);
     return hr;
 }
+// EnqueueMakeResident where every object is already resident in Glidepath's blocks: the game's fence
+// must still be signalled, and only after any earlier paging work the game queued on this device (it
+// may wait on this value expecting those to be done). Signalling it from the CPU at once could jump
+// ahead of them (the Control Resonant loading crash), and waiting on the CPU stalls the calling game
+// thread. So the call goes to Windows' paging queue as usual, with one tiny heap of Glidepath's own
+// that is always resident: Windows signals the fence in order after the earlier work, without a wait.
+static SRWLOCK      g_enqHeapLock = SRWLOCK_INIT;
+static ID3D12Heap*  g_enqHeap;          // 64 KB, kept for the session
+static ID3D12Device* g_enqHeapDev;
+static volatile LONG g_enqCarried, g_enqCpuSignals;
+
+static ID3D12Pageable* EnqCarrier(ID3D12Device* d)
+{
+    AcquireSRWLockShared(&g_enqHeapLock);
+    ID3D12Heap* h = g_enqHeapDev == d ? g_enqHeap : NULL;
+    ReleaseSRWLockShared(&g_enqHeapLock);
+    if (h) return h;
+    AcquireSRWLockExclusive(&g_enqHeapLock);
+    if (g_enqHeapDev != d || !g_enqHeap)
+    {
+        D3D12_HEAP_DESC hd = {};
+        hd.SizeInBytes = 65536;
+        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        ID3D12Heap* nh = NULL;
+        if (SUCCEEDED(o_CH ? o_CH(d, &hd, IID_PPV_ARGS(&nh)) : d->CreateHeap(&hd, IID_PPV_ARGS(&nh))) && nh)
+        {
+            g_enqHeap = nh;   // an older device's heap is left as it is (rare; that device is gone)
+            g_enqHeapDev = d;
+        }
+    }
+    h = g_enqHeapDev == d ? g_enqHeap : NULL;
+    ReleaseSRWLockExclusive(&g_enqHeapLock);
+    return h;
+}
+
 static HRESULT STDMETHODCALLTYPE h_Enqueue(ID3D12Device* d, D3D12_RESIDENCY_FLAGS f, UINT n,
     ID3D12Pageable* const* objs, ID3D12Fence* fence, UINT64 value)
 {
@@ -2641,8 +2751,18 @@ static HRESULT STDMETHODCALLTYPE h_Enqueue(ID3D12Device* d, D3D12_RESIDENCY_FLAG
     ID3D12Pageable** keep;
     UINT n2 = n;
     ID3D12Pageable* const* use = PtResidency(n2, objs, keep);
-    // all of them left out: nothing to page in, so the fence is signalled at once
-    HRESULT hr = n2 || !n ? o_Enqueue(d, f, n2, use, fence, value) : fence ? fence->Signal(value) : S_OK;
+    HRESULT hr;
+    if (n2 || !n) hr = o_Enqueue(d, f, n2, use, fence, value);
+    else if (ID3D12Pageable* carrier = fence ? EnqCarrier(d) : NULL)
+    {
+        hr = o_Enqueue(d, f, 1, &carrier, fence, value);
+        InterlockedIncrement(&g_enqCarried);
+    }
+    else
+    {
+        hr = fence ? fence->Signal(value) : S_OK;   // no carrier heap (out of memory): the old way
+        if (fence) InterlockedIncrement(&g_enqCpuSignals);
+    }
     free(keep);
     Finish(s, K_ENQUEUE, hr, 0, NULL, (UINT32)f, NULL, n);
     return hr;
@@ -2948,11 +3068,13 @@ static void OnFrame()
     double ms = Ms(ft);
     bool hitch = ms >= g_cfg.hitchMs;
     NoteFrame(now, ms);
+    PacingOnFrame(ms, g_sub.on != 0, g_cfg.maxFps > 0 || (g_cfg.autoCap && PacingAutoFps() > 0));
     g_stats.frames++; g_stats.frameMs += ms; if (ms > g_stats.worstMs) g_stats.worstMs = ms;
     g_stats.creates += creates; g_stats.mb += by / 1048576.0;
     g_stats.createMs += Ms(ct); g_stats.waitMs += Ms(wt);
     g_stats.psos += psos; g_stats.psoMs += psoMs; if (psoLongest > g_stats.psoLongest) g_stats.psoLongest = psoLongest;
     if (hitch) g_stats.hitches++;
+    SamplerNoteFrameThread();
     if (hitch) SamplerOnHitch(now, ft, Ms(now - g_qpc0));   // GLIDEPATH: what the game's threads were doing
 
     if (g_cfg.logging >= 3 && g_ring)
@@ -2991,6 +3113,11 @@ static void OnFrame()
             g_stats.creates / (double)(g_stats.frames ? g_stats.frames : 1), g_stats.mb, g_stats.createMs, g_stats.waitMs,
             g_stats.psos, g_stats.psoMs, g_stats.psoLongest, g_pso.allocators[D3D12_COMMAND_LIST_TYPE_DIRECT],
             g_pso.allocators[D3D12_COMMAND_LIST_TYPE_COMPUTE], g_pso.allocators[D3D12_COMMAND_LIST_TYPE_COPY], vram);
+        {
+            char lows[192];
+            PacingWindowLows(lows, sizeof(lows));
+            if (lows[0]) Log2("LOWS %.0f s: %s", Ms(now - g_stats.windowStart) / 1000.0, lows);
+        }
         if (g_sub.tierOk)
         {
             char sum[640];
@@ -3009,6 +3136,10 @@ static void OnFrame()
                          " | placed in the pool %ld, initialized in %ld batches (%.1f ms in all, %ld waits), %ld not queued",
                          g_rtSeen, g_rtHadFlag, g_rtChanged, g_rtPooled, g_rtFlushes, Ms(g_rtFlushTicks), g_rtWaits, g_rtDropped);
             }
+            if (g_sub.residencySkipped)
+                Log2("RESIDENCY: %ld MakeResident/Evict/Enqueue calls on pooled resources skipped (blocks already resident) | "
+                     "%ld paging requests with only pooled resources passed on in order (%ld signalled from the CPU)",
+                    g_sub.residencySkipped, g_enqCarried, g_enqCpuSignals);
             LONG asked = 0;
             for (int i = 0; i < 5; ++i) asked += g_sub.prioAsked[i];
             if (asked || g_sub.prioOthers || g_sub.prioChanged || g_prioCalls)
@@ -3061,7 +3192,7 @@ static FrameLimiter g_lim;
 
 static void LimitFrame()
 {
-    int fps = g_cfg.maxFps;
+    int fps = g_cfg.maxFps > 0 ? g_cfg.maxFps : g_cfg.autoCap ? PacingAutoFps() : 0;
     if (fps <= 0) { g_lim.last = 0; return; }
     LONGLONG period = g_qpcFreq / fps;
     LONGLONG now = Now();
@@ -3101,7 +3232,9 @@ static void NoteDisplay(IDXGISwapChain* sc)
     static UINT frames = 0, w = 0, h = 0;
     if (frames++ % 120) return;
     DXGI_SWAP_CHAIN_DESC d = {};
-    if (FAILED(sc->GetDesc(&d)) || (d.BufferDesc.Width == w && d.BufferDesc.Height == h)) return;
+    if (FAILED(sc->GetDesc(&d))) return;
+    PacingNoteWindow(d.OutputWindow);   // AutoCap: the screen the game is on
+    if (d.BufferDesc.Width == w && d.BufferDesc.Height == h) return;
     w = d.BufferDesc.Width; h = d.BufferDesc.Height;
     BOOL full = FALSE;
     sc->GetFullscreenState(&full, NULL);
@@ -5592,6 +5725,7 @@ static DWORD WINAPI KeyThread(LPVOID)
     for (;;)
     {
         Sleep(30);
+        PacingTick(g_cfg.autoCap && g_cfg.maxFps <= 0);
         for (int k = 0; k < pendingCount; )
         {
             if (Ms(Now() - pending[k].press) < MARK_AFTER_MS) { ++k; continue; }
@@ -5635,6 +5769,7 @@ static DWORD WINAPI KeyThread(LPVOID)
             GetLocalTime(&st);
             LONGLONG press = Now();
             InterlockedExchange64(&g_pt.lastMark, press);
+            PacingMark();
             Log2("MARK %d by the player at %02d:%02d:%02d (%.0f ms)", ++marks, st.wHour, st.wMinute, st.wSecond,
                 Ms(press - g_qpc0));
             if (pendingCount < 16) pending[pendingCount++] = { marks, press };
@@ -5684,6 +5819,12 @@ static void LoadConfigLive()
         if (c.maxFps) Log2("config: MaxFps = %d (live)", c.maxFps);
         else Log2("config: MaxFps off (live)");
     }
+    if (c.autoCap != g_cfg.autoCap)
+    {
+        g_cfg.autoCap = c.autoCap;
+        Log2("config: AutoCap = %d (live)%s", c.autoCap, c.autoCap && g_cfg.maxFps > 0 ? " - MaxFps is set, so MaxFps wins" : "");
+    }
+    if (c.timerRes != g_cfg.timerRes) Log2("config: TimerResolution = %d - read at launch, so it takes effect next launch", c.timerRes);
     if (c.dataReadMBs != g_cfg.dataReadMBs)
     {
         g_cfg.dataReadMBs = c.dataReadMBs;
@@ -5952,9 +6093,10 @@ static DWORD WINAPI InitThread(LPVOID)
         g_cfg.maxPoolMB, g_cfg.maxResourceKB, g_cfg.hostBlockMB, g_cfg.maxHostPoolMB);
     Log("config: MaxFps = %d | Reflex = %d | DataReadMBs = %d | RaiseDirectQueue = %d", g_cfg.maxFps, g_cfg.reflex,
         g_cfg.dataReadMBs, g_cfg.raiseDirectQueue);
+    Log("config: AutoCap = %d | TimerResolution = %d | FrameTimes = %d", g_cfg.autoCap, g_cfg.timerRes, g_cfg.frameTimes);
     Log("config: RaiseCopyQueue = %d | SuballocateGpuWrittenTextures = %d | SuballocateZeroed = %d", g_cfg.raiseCopyQueue,
         g_cfg.subGpuTextures, g_cfg.subZeroed);
-    Log("config: ZeroedGpuWrittenTextures = %d", g_cfg.subZeroedUavTex);
+    Log("config: ZeroedGpuWrittenTextures = %d | SuballocateNotResident = %d", g_cfg.subZeroedUavTex, g_cfg.subNotResident);
     Log("config: Probe = %d | CrashInfo = %d | [Engine] %d setting%s", g_cfg.probe, g_cfg.crashInfo, g_cfg.nEngine, g_cfg.nEngine == 1 ? "" : "s");
     if (g_cfg.fakeVramMB || g_cfg.debugLayer)
         Log("config: TESTING - FakeVramMB = %d | DebugLayer = %d", g_cfg.fakeVramMB, g_cfg.debugLayer);
@@ -6004,6 +6146,8 @@ static DWORD WINAPI InitThread(LPVOID)
         PsoInit(g_files.iniPath, dir);
         SamplerSetLog(Log);
         SamplerInit(g_files.iniPath, dir);
+        PacingSetLog(Log);          // GLIDEPATH 0.6: timer resolution, session recorder
+        PacingInit(g_files.iniPath, dir, g_cfg.timerRes, g_cfg.frameTimes);
         UeConSetLog(Log);           // GLIDEPATH (experimental): console variables set after startup
         UeConInit(g_files.iniPath);
     }

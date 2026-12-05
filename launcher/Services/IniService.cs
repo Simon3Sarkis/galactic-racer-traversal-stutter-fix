@@ -87,6 +87,43 @@ public class IniService
         File.WriteAllText(iniPath, string.Join(nl, lines) + nl, new UTF8Encoding(false));
     }
 
+    /// <summary>
+    /// Replaces everything in one section with the given lines (the section is created at the
+    /// end when missing). Comment lines inside the section are dropped with the old values.
+    /// </summary>
+    public void ReplaceSection(GameEntry game, string section, IEnumerable<string> newLines)
+    {
+        string iniPath = IniPath(game);
+        if (!File.Exists(iniPath))
+        {
+            string template = TemplateFor(game, null);
+            if (File.Exists(template)) File.Copy(template, iniPath, true);
+            else File.WriteAllText(iniPath, "");
+        }
+        string text = File.ReadAllText(iniPath);
+        string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+        var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+        if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+
+        int start = lines.FindIndex(l => l.Trim().Equals($"[{section}]", StringComparison.OrdinalIgnoreCase));
+        var body = newLines.ToList();
+        if (start < 0)
+        {
+            if (lines.Count > 0 && lines[^1].Trim().Length > 0) lines.Add("");
+            lines.Add($"[{section}]");
+            lines.AddRange(body);
+        }
+        else
+        {
+            int end = start + 1;
+            while (end < lines.Count && !(lines[end].Trim().StartsWith('[') && lines[end].Trim().EndsWith(']'))) end++;
+            lines.RemoveRange(start + 1, end - start - 1);
+            if (start + 1 < lines.Count) body.Add("");   // keep a blank line before the next section
+            lines.InsertRange(start + 1, body);
+        }
+        File.WriteAllText(iniPath, string.Join(nl, lines) + nl, new UTF8Encoding(false));
+    }
+
     public string TemplateFor(GameEntry game, string? profileFileName)
     {
         if (!string.IsNullOrEmpty(profileFileName)) return Path.Combine(_paths.ProfilesDir, profileFileName);
@@ -133,6 +170,8 @@ public class IniService
             string p = Path.Combine(game.BinDir, f);
             if (File.Exists(p)) File.Delete(p);
         }
+        string sessions = Path.Combine(game.BinDir, "glidepath_sessions");
+        if (Directory.Exists(sessions)) try { Directory.Delete(sessions, true); } catch (IOException) { }
         if (deletePipelinesCache)
         {
             string pp = Path.Combine(game.BinDir, "glidepath_pipelines.bin");

@@ -81,6 +81,12 @@ public static class SettingCatalog
             "With this on, those buffers come from the pool too, and Glidepath prepares each one before the game " +
             "uses it.\n\nTurn it off if you see flicker, black areas or garbage on screen.",
             SettingKind.Toggle, "0"),
+        new(GMemory, "Fix", "SuballocateNotResident", "Include not-resident memory requests",
+            "Some engines (such as Remedy's Northlight in Control and Alan Wake 2) create almost every resource " +
+            "with the not-resident flag (0x800) and page it in later.\n\n" +
+            "With this on, those requests come from Glidepath's already-resident blocks and their residency calls " +
+            "are skipped, cutting streaming hitches. Turn it off if the game runs short of video memory.",
+            SettingKind.Toggle, "0"),
         new(GMemory, "Fix", "RaiseCopyQueue", "Faster texture uploads",
             "Gives the game's texture-upload work high priority on the graphics card, so new areas finish " +
             "loading their textures sooner.",
@@ -187,6 +193,19 @@ public static class SettingCatalog
             "Caps the frame rate with even frame pacing. 0 = no limit (use the game's or your driver's limiter).\n\n" +
             "Changes apply while the game runs.",
             SettingKind.Number, "0", Min: 0, Max: 2000, Unit: "FPS (0 = off)", LiveReload: true),
+        new(GPerf, "FrameRate", "AutoCap", "Cap just under the refresh rate",
+            "For G-Sync and FreeSync screens. When 'Frame rate limit' is 0, caps the frame rate a little below your " +
+            "screen's refresh rate (138 fps on a 144 Hz screen, 224 on 240 Hz), the margin NVIDIA Reflex uses. That keeps " +
+            "every frame inside the variable refresh range, so frames never wait for the screen and pacing stays even.\n\n" +
+            "Glidepath reads the refresh rate of the screen the game is on. With frame generation (DLSS FG, FSR FG) " +
+            "use the driver's or the game's limiter instead.\n\nChanges apply while the game runs.",
+            SettingKind.Toggle, "0", LiveReload: true),
+        new(GPerf, "FrameRate", "TimerResolution", "Finer Windows timer",
+            "Windows wakes sleeping programs on a timer tick, which can be as coarse as 15.6 ms. Games that pace " +
+            "themselves by sleeping, and Glidepath's own frame limiter, are only as even as that tick.\n\n" +
+            "With this on, the game gets a 0.5 ms timer, also while its window is in the background. It only affects " +
+            "the game, not the rest of Windows.",
+            SettingKind.Toggle, "1"),
         new(GPerf, "Advanced", "CacheCores", "Keep the game on the V-Cache cores",
             "For AMD Ryzen X3D processors with two dies (such as the 7950X3D or 9950X3D). Keeps the game on the die " +
             "with the extra cache, which runs games faster.\n\nAMD's driver only does this for games it recognizes. " +
@@ -201,21 +220,17 @@ public static class SettingCatalog
             "anything.\n\nTurn it OFF if you use another mod installed as d3d12.dll (OptiScaler, RE4RS, SCSKiller and " +
             "similar): with it on, the game may not start.",
             SettingKind.Toggle, "1"),
-        new(GPerf, "UE", "Enabled", "Apply engine tweaks (Unreal Engine)",
-            "For Unreal Engine games: writes Glidepath's engine settings (smoother streaming, crash tracking off) into " +
-            "the game's Engine.ini every launch. Only the listed settings are changed; the rest of the file is kept.",
-            SettingKind.Toggle, "1"),
-        new(GPerf, "UE", "ConfigFolder", "Game's settings folder name",
-            "The folder under %LOCALAPPDATA% where an Unreal Engine game keeps Saved\\Config. Usually set by the " +
-            "game's profile; leave empty if unsure.",
-            SettingKind.Text, "", Advanced: true),
-
         // ---------------- Logging and troubleshooting ----------------
         new(GTrouble, "Advanced", "Logging", "Log detail",
             "How much goes into glidepath.log, next to the game.\n\nNormal lists each stutter and its cause, plus a " +
             "summary every 30 seconds, which is what's needed for bug reports. 'Everything' makes very large files.",
             SettingKind.Choice, "2",
             Options: new[] { new SettingOption("0", "Off"), new SettingOption("1", "Errors only"), new SettingOption("2", "Normal"), new SettingOption("3", "Everything") }),
+        new(GTrouble, "Advanced", "FrameTimes", "Record frame times",
+            "Saves every frame's time to the glidepath_sessions folder next to the game (about 1 MB per hour), plus a " +
+            "copy of the settings each session started with. The Last session tab draws its graph, 1% lows and " +
+            "comparisons from these. The last 20 sessions are kept.",
+            SettingKind.Toggle, "1"),
         new(GTrouble, "Advanced", "HitchMs", "Count as a stutter above",
             "A frame that takes longer than this is logged as a stutter, with its cause.",
             SettingKind.Number, "20", Min: 1, Max: 1000, Unit: "ms"),
