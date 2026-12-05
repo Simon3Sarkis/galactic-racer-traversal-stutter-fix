@@ -978,6 +978,9 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
     BYTE* w = (BYTE*)a->stream.data();
     memcpy(w, p, a->size);
     bool hasInput = false, hasMesh = false, depthEnable = true, depthWrite = true;
+    bool indepBlend = false;
+    bool rtBlended[8] = {};
+    UINT numRtv = 0;
     DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     for (size_t off = 0; off < a->size; )
     {
@@ -997,6 +1000,18 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
             const D3D12_DEPTH_STENCIL_DESC* ds = (const D3D12_DEPTH_STENCIL_DESC*)in;
             depthEnable = ds->DepthEnable != FALSE;
             depthWrite = ds->DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+        }
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND)
+        {
+            const D3D12_BLEND_DESC* bd = (const D3D12_BLEND_DESC*)in;
+            indepBlend = bd->IndependentBlendEnable != FALSE;
+            for (int i = 0; i < 8; ++i)
+                rtBlended[i] = bd->RenderTarget[i].BlendEnable != FALSE && bd->RenderTarget[i].DestBlend != D3D12_BLEND_ZERO;
+        }
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS)
+        {
+            const D3D12_RT_FORMAT_ARRAY* rtf = (const D3D12_RT_FORMAT_ARRAY*)in;
+            numRtv = rtf->NumRenderTargets;
         }
         switch (si.kind)
         {
@@ -1058,11 +1073,16 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
         }
         }
     }
-    // Never stand in for fullscreen / post-process / LUT / tonemapper / UI / deferred-light passes:
-    // skipping a cached LUT or screen pass (e.g. UE5 CombineLUTs) turns the image purple or blank.
-    // Require a depth buffer + depth test AND either vertex input, mesh shader, or depth writing
-    // (catches vertex-pulling 3D geometry & shadow passes without touching LUTs/UI/deferred quads).
-    if (!a->compute && (dsvFormat == DXGI_FORMAT_UNKNOWN || !depthEnable || (!hasInput && !hasMesh && !depthWrite)))
+    // Never stand in for opaque fullscreen / post-process / LUT / tonemapper passes:
+    // skipping a cached LUT or opaque screen pass (e.g. UE5 CombineLUTs) turns the image purple or blank.
+    // Stand in for 3D depth-tested geometry (including mesh-shader and vertex-pulling depth/shadow passes)
+    // and true blended passes where every active RTV composites onto existing contents (translucent VFX,
+    // vertex-pulling particles, volumetric fog, decals, deferred lights, alpha-blended HUD/UI).
+    bool allBlended = numRtv > 0;
+    for (UINT i = 0; i < numRtv && i < 8 && allBlended; ++i)
+        allBlended = rtBlended[indepBlend ? i : 0];
+    bool safe3d = dsvFormat != DXGI_FORMAT_UNKNOWN && depthEnable && (hasInput || hasMesh || depthWrite);
+    if (!a->compute && !safe3d && !allBlended)
         return false;
     return true;
 }
@@ -1610,10 +1630,17 @@ static int s_aheadCompute = 1;
 static int s_aheadWant = 0;               // [Shaders] Ahead = 1 (even without a recipe file)
 static int s_aheadLiveOnly = 0;           // 1 when running live recipe-less compute build-ahead
 static volatile LONG s_liveStarted = 0;
-struct ComputeLayout { std::string prefix; std::string suffix; int hits = 0; bool conflict = false; bool locked = false; };
+struct ComputeLayout { std::string prefix; std::string suffix; int hits = 0; bool ready = false; bool conflict = false; bool locked = false; };
+struct PendingGuess { std::string dg; std::vector<BYTE> code; };
 static ComputeLayout s_layouts[65];
 static bool s_layoutHave[65];
+static std::unordered_map<UINT64, ComputeLayout> s_bindLayouts;                 // DXIL PSV0 resource-binding hash -> layout (s_aheadLock)
+static std::unordered_map<UINT64, std::vector<PendingGuess>> s_bindWait;        // DXIL shaders waiting for their binding layout (s_aheadLock)
+static size_t s_bindWaitBytes = 0;
+static const size_t BIND_LAYOUT_MAX = 4096;
+static const size_t BIND_WAIT_MAX_BYTES = 64 * 1024 * 1024;
 static int s_liveLayouts = 0, s_liveConfirmed = 0, s_liveConflicts = 0, s_liveTotalHits = 0;
+static int s_liveBindLayouts = 0, s_liveBindConfirmed = 0, s_liveBindConflicts = 0, s_liveBindTotalHits = 0;
 static std::unordered_set<std::string> s_liveLearnSeen;  // CS digests already used for layout learning (s_aheadLock)
 static std::unordered_set<std::string> s_guessSeen;      // digests looked at already (s_aheadLock)
 static std::unordered_set<std::string> s_guessKeys;      // pipeline keys built by guess (s_aheadLock)
@@ -1785,8 +1812,9 @@ static bool DxbcChecksumOk(const BYTE* code, size_t size)
 // From a verified shader's code: its stage (5 = compute) and how many constant buffers it
 // declares (highest register + 1). Unreal strips the reflection data, so the declarations
 // at the start of the code are read. -1 if the code can't be followed.
-static int ShaderStageAndCbs(const BYTE* code, size_t size, int* cbs)
+static int ShaderStageAndCbs(const BYTE* code, size_t size, int* cbs, UINT64* bindHash = NULL)
 {
+    if (bindHash) *bindHash = 0;
     if (!code || size < 32 || memcmp(code, "DXBC", 4) != 0) return -1;
     UINT32 chunks = *(const UINT32*)(code + 28);
     for (UINT32 c = 0; c < chunks && 32 + c * 4 + 4 <= size; ++c)
@@ -1816,10 +1844,12 @@ static int ShaderStageAndCbs(const BYTE* code, size_t size, int* cbs)
         return stage;
     }
     // DXIL (shader model 6): the stage from the DXIL part's program header (same layout as
-    // SHEX's version token), the constant buffers from the PSV0 part's resource table
-    // (Stellar Blade, 2026-12-02: cb count -> root signature holds for all 13,709 compute
-    // pipelines, as in the DXBC games).
+    // SHEX's version token), the constant buffers and full sorted resource-binding signature
+    // from the PSV0 part's resource table (FF7 Rebirth: cb count alone conflicts on 10/11
+    // buckets, while sorted PSV0 (type, space, lower, upper) has 0 conflicts across all 17,744
+    // compute pipelines).
     int stage = -1, top = -1;
+    UINT64 bhash = 0;
     for (UINT32 c = 0; c < chunks && 32 + c * 4 + 4 <= size; ++c)
     {
         UINT32 off = *(const UINT32*)(code + 32 + c * 4);
@@ -1840,18 +1870,35 @@ static int ShaderStageAndCbs(const BYTE* code, size_t size, int* cbs)
                 if (p + 4 > len) return -1;
                 UINT32 es = *(const UINT32*)(d + p); p += 4;
                 if (es < 16 || p + (size_t)count * es > len) return -1;
+                struct BindRec { UINT32 v[4]; };
+                std::vector<BindRec> recs;
+                if (bindHash && count <= 1024) recs.reserve(count);
                 for (UINT32 i = 0; i < count; ++i)
                 {
                     const UINT32* e = (const UINT32*)(d + p + (size_t)i * es);   // type, space, lower, upper
+                    if (bindHash && count <= 1024) recs.push_back({ { e[0], e[1], e[2], e[3] } });
                     if (e[0] != 2) continue;                                       // CBV
                     UINT32 hi = e[3] == 0xFFFFFFFFu ? e[2] : e[3];
                     if (hi < 64 && (int)hi + 1 > top) top = (int)hi + 1;
                 }
+                if (bindHash && count <= 1024)
+                {
+                    std::sort(recs.begin(), recs.end(), [](const BindRec& a, const BindRec& b) {
+                        for (int k = 0; k < 4; ++k) if (a.v[k] != b.v[k]) return a.v[k] < b.v[k];
+                        return false;
+                    });
+                    bhash = Fnv(recs.data(), recs.size() * sizeof(BindRec)) | 1ull;
+                }
+            }
+            else if (bindHash)
+            {
+                bhash = Fnv("PSV0", 4) | 1ull;
             }
         }
     }
     if (stage < 0 || top < 0) return -1;
     *cbs = top;
+    if (bindHash) *bindHash = bhash;
     return stage;
 }
 
@@ -1937,7 +1984,8 @@ static void AheadGuess(const ScoutHit& h, const std::string& dg)
     }
     if (!ok) return;                                  // a plain copy still being written: looked at again next pass
     int cbs = 0;
-    int stage = ShaderStageAndCbs(copy.data(), copy.size(), &cbs);
+    UINT64 bindHash = 0;
+    int stage = ShaderStageAndCbs(copy.data(), copy.size(), &cbs, &bindHash);
     int idx = -1;
     AcquireSRWLockExclusive(&s_aheadLock);
     bool first = s_guessSeen.insert(dg).second;
@@ -1946,14 +1994,37 @@ static void AheadGuess(const ScoutHit& h, const std::string& dg)
         InterlockedIncrement(&s_guessShaders);
         if (unpacked) InterlockedIncrement(&s_guessUnpacked);
         if (AheadSecs() > 35 && s_guessShaders < 2600) PLOG("AHEAD: unrecorded compute shader found at %.1f s (%s copy, %u bytes)", AheadSecs(), unpacked ? "compressed" : "plain", h.size);
-        if (cbs < 0 || cbs > 64 || !s_layoutHave[cbs]) InterlockedIncrement(&s_guessNoLayout);
+        const ComputeLayout* lay = NULL;
+        if (bindHash)
+        {
+            auto it = s_bindLayouts.find(bindHash);
+            if (it != s_bindLayouts.end() && it->second.ready && !it->second.conflict)
+                lay = &it->second;
+        }
+        if (!lay && cbs >= 0 && cbs <= 64 && s_layoutHave[cbs] &&
+            (s_layouts[cbs].locked || s_liveConflicts == 0 || s_liveBindConfirmed == 0))
+            lay = &s_layouts[cbs];
+        if (!lay)
+        {
+            InterlockedIncrement(&s_guessNoLayout);
+            if (bindHash && !s_aheadStop && !s_aheadShader.count(dg) && !s_liveLearnSeen.count(dg))
+            {
+                auto it = s_bindLayouts.find(bindHash);
+                if ((it == s_bindLayouts.end() || !it->second.conflict) &&
+                    s_bindWaitBytes + copy.size() <= BIND_WAIT_MAX_BYTES)
+                {
+                    s_bindWaitBytes += copy.size();
+                    s_bindWait[bindHash].push_back({ dg, std::move(copy) });
+                }
+            }
+        }
         else if (s_recipes.size() < s_recipes.capacity() && !s_aheadShader.count(dg))
         {
-            // Rebuild the exact key shape (prefix + CS + suffix) observed for this engine & cb count
+            // Rebuild the exact key shape (prefix + CS + suffix) observed for this engine & layout
             Recipe r; r.missing = 0; r.seconds = 0; r.compute = true; r.guess = true;
-            r.key = s_layouts[cbs].prefix;
+            r.key = lay->prefix;
             Put32(r.key, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS); Put32(r.key, 20); r.key.append(dg); Put32(r.key, h.size);
-            r.key += s_layouts[cbs].suffix;
+            r.key += lay->suffix;
             s_guessKeys.insert(r.key);
             s_aheadShader.emplace(dg, std::move(copy));
             idx = (int)s_recipes.size();
@@ -2418,7 +2489,7 @@ static DWORD WINAPI AheadScanThread(LPVOID)
                  pass, AheadSecs(), s_scanRead / 1048576.0, inUse / 1048576.0, ms, listMs, s_aheadFound, total, s_aheadReady, s_recipes.size(), s_aheadBuilt, s_aheadHad, s_aheadUnpacked, s_aheadBad);
         LONG deltaFound = s_aheadLiveOnly ? (lastGuess >= 0 ? (s_guessShaders - lastGuess) : 0)
                                           : (lastFound >= 0 ? (s_aheadFound - lastFound) : 0);
-        idle = deltaFound == 0 ? idle + 1 : 0;
+        idle = (s_aheadLiveOnly ? (deltaFound < 8) : (deltaFound == 0)) ? idle + 1 : 0;
         lastFound = s_aheadFound;
         LONG64 mb = (LONG64)(s_scanRead >> 20);
         // Only extend fast scanning when a meaningful batch (>=10 shaders) is still loading in
@@ -2450,8 +2521,8 @@ static void AheadStatus()
     if (!s_ahead) return;
     if (s_aheadLiveOnly)
     {
-        PLOG("AHEAD (live compute): %ld shaders found (%ld unpacked) | %d layouts learned | built %ld, game had first %ld, failed %ld, no layout %ld | used %ld | %ld scans (%s)",
-             s_guessShaders, s_guessUnpacked, s_liveLayouts, s_guessBuilt, s_guessHad, s_guessFailed, s_guessNoLayout, s_guessUsed, s_aheadPasses,
+        PLOG("AHEAD (live compute): %ld shaders found (%ld unpacked) | %d cbv + %d binding layouts | built %ld, game had first %ld, failed %ld, no layout %ld | used %ld | %ld scans (%s)",
+             s_guessShaders, s_guessUnpacked, s_liveLayouts, s_liveBindLayouts, s_guessBuilt, s_guessHad, s_guessFailed, s_guessNoLayout, s_guessUsed, s_aheadPasses,
              s_aheadScanning ? "still scanning" : "scan finished");
         return;
     }
@@ -2464,15 +2535,16 @@ static void AheadStatus()
 }
 
 // Lazily start live recipe-less compute build-ahead once the game has confirmed a consistent
-// constant-buffer-count -> root-signature layout at runtime.
+// compute layout (by constant-buffer count or DXIL PSV0 resource-binding signature) at runtime.
 static void AheadStartLive()
 {
     if (InterlockedExchange(&s_liveStarted, 1) != 0) return;
-    int layouts = 0;
+    int cbvLayouts = 0, bindLayouts = 0;
     AcquireSRWLockExclusive(&s_aheadLock);
     if (s_ahead || s_aheadStop) { ReleaseSRWLockExclusive(&s_aheadLock); return; }
     s_recipes.reserve(GUESS_MAX);
-    layouts = s_liveLayouts;
+    cbvLayouts = s_liveLayouts;
+    bindLayouts = s_liveBindLayouts;
     s_aheadLiveOnly = 1;
     s_ahead = 1;
     InterlockedExchange(&s_aheadScanning, 1);
@@ -2482,14 +2554,43 @@ static void AheadStartLive()
     int scanThreads = s_aheadScanThreads > 0 ? s_aheadScanThreads : AutoThreads(4, 4, 4);
     if (scanThreads > 4) scanThreads = 4;
     s_aheadScanThreads = scanThreads;
-    PLOG("AHEAD (live compute): started without a recipe file (%d layouts learned) - %d build threads, %d scan threads",
-         layouts, buildThreads, scanThreads);
+    PLOG("AHEAD (live compute): started without a recipe file (%d cbv, %d binding layouts learned) - %d build threads, %d scan threads",
+         cbvLayouts, bindLayouts, buildThreads, scanThreads);
     HANDLE t = CreateThread(NULL, 0, AheadScanThread, NULL, 0, NULL);
     if (t) CloseHandle(t);
     for (int i = 0; i < buildThreads; ++i) { t = CreateThread(NULL, 0, AheadBuildWorker, NULL, 0, NULL); if (t) CloseHandle(t); }
 }
 
-// Learn the engine's compute pipeline template (prefix + CS + suffix) keyed by constant-buffer count.
+// Promote any previously scanned DXIL compute shaders that were waiting for this binding layout.
+// Caller holds s_aheadLock exclusively.
+static void AheadFlushBindWaitLocked(UINT64 bindHash, const ComputeLayout& lay, std::vector<int>& outIdxs)
+{
+    auto it = s_bindWait.find(bindHash);
+    if (it == s_bindWait.end()) return;
+    std::vector<PendingGuess> list = std::move(it->second);
+    s_bindWait.erase(it);
+    for (auto& pg : list)
+    {
+        if (s_bindWaitBytes >= pg.code.size()) s_bindWaitBytes -= pg.code.size();
+        else s_bindWaitBytes = 0;
+        if (s_recipes.size() >= s_recipes.capacity() || s_aheadShader.count(pg.dg) || s_liveLearnSeen.count(pg.dg))
+            continue;
+        UINT32 sz = (UINT32)pg.code.size();
+        Recipe r; r.missing = 0; r.seconds = 0; r.compute = true; r.guess = true;
+        r.key = lay.prefix;
+        Put32(r.key, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS); Put32(r.key, 20); r.key.append(pg.dg); Put32(r.key, sz);
+        r.key += lay.suffix;
+        s_guessKeys.insert(r.key);
+        s_aheadShader.emplace(pg.dg, std::move(pg.code));
+        int idx = (int)s_recipes.size();
+        s_recipes.push_back(std::move(r));
+        outIdxs.push_back(idx);
+        InterlockedDecrement(&s_guessNoLayout);
+    }
+}
+
+// Learn the engine's compute pipeline template (prefix + CS + suffix) keyed by constant-buffer
+// count and (for DXIL SM6) full sorted PSV0 resource-binding signature.
 static void AheadLearnCompute(const std::string& key, const BYTE* cs, size_t csLen, const std::string& dg)
 {
     if (s_aheadStop || !s_aheadCompute || (!s_ahead && !s_async && !s_aheadWant)) return;
@@ -2520,11 +2621,14 @@ static void AheadLearnCompute(const std::string& key, const BYTE* cs, size_t csL
     if (csStart == std::string::npos || !rsHash) return;
 
     int cbs = 0;
-    if (ShaderStageAndCbs(cs, csLen, &cbs) != 5 || cbs < 0 || cbs > 64) return;
+    UINT64 bindHash = 0;
+    if (ShaderStageAndCbs(cs, csLen, &cbs, &bindHash) != 5 || cbs < 0 || cbs > 64) return;
     std::string prefix = key.substr(0, csStart);
     std::string suffix = key.substr(csEnd);
 
     bool startLive = false, stopLive = false;
+    int cbvConf = 0, bindConf = 0;
+    std::vector<int> flushed;
     AcquireSRWLockExclusive(&s_aheadLock);
     if (s_liveLearnSeen.insert(dg).second)
     {
@@ -2533,8 +2637,8 @@ static void AheadLearnCompute(const std::string& key, const BYTE* cs, size_t csL
         {
             if (cl.hits == 0)
             {
-                cl.prefix = std::move(prefix);
-                cl.suffix = std::move(suffix);
+                cl.prefix = prefix;
+                cl.suffix = suffix;
                 cl.hits = 1;
                 ++s_liveTotalHits;
                 if (s_liveConfirmed >= 2 && s_liveConflicts == 0 && !s_layoutHave[cbs])
@@ -2547,10 +2651,10 @@ static void AheadLearnCompute(const std::string& key, const BYTE* cs, size_t csL
             {
                 ++cl.hits;
                 ++s_liveTotalHits;
+                if (cl.hits == 2) ++s_liveConfirmed;
                 if (!s_layoutHave[cbs] && cl.hits >= 2)
                 {
                     s_layoutHave[cbs] = true;
-                    ++s_liveConfirmed;
                     ++s_liveLayouts;
                 }
             }
@@ -2559,19 +2663,96 @@ static void AheadLearnCompute(const std::string& key, const BYTE* cs, size_t csL
                 if (s_layoutHave[cbs]) { s_layoutHave[cbs] = false; --s_liveLayouts; }
                 cl.conflict = true;
                 ++s_liveConflicts;
-                if (s_aheadLiveOnly && s_liveConflicts > s_liveConfirmed + 4)
-                    stopLive = (InterlockedExchange(&s_aheadStop, 1) == 0);
             }
         }
-        startLive = !s_ahead && !s_aheadStop && !s_liveStarted && (s_async || s_aheadWant) &&
-                    s_liveConfirmed >= 1 && s_liveTotalHits >= 4 && s_liveConflicts <= s_liveConfirmed;
+
+        if (bindHash)
+        {
+            auto it = s_bindLayouts.find(bindHash);
+            if (it != s_bindLayouts.end() || s_bindLayouts.size() < BIND_LAYOUT_MAX)
+            {
+                ComputeLayout& bl = it != s_bindLayouts.end() ? it->second : s_bindLayouts[bindHash];
+                if (!bl.locked && !bl.conflict)
+                {
+                    if (bl.hits == 0)
+                    {
+                        bl.prefix = prefix;
+                        bl.suffix = suffix;
+                        bl.hits = 1;
+                        ++s_liveBindTotalHits;
+                        if (s_liveBindConfirmed >= 2 && s_liveBindConflicts == 0 && !bl.ready)
+                        {
+                            bl.ready = true;
+                            ++s_liveBindLayouts;
+                            AheadFlushBindWaitLocked(bindHash, bl, flushed);
+                        }
+                    }
+                    else if (bl.prefix == prefix && bl.suffix == suffix)
+                    {
+                        ++bl.hits;
+                        ++s_liveBindTotalHits;
+                        if (bl.hits == 2) ++s_liveBindConfirmed;
+                        if (!bl.ready && bl.hits >= 2)
+                        {
+                            bl.ready = true;
+                            ++s_liveBindLayouts;
+                            AheadFlushBindWaitLocked(bindHash, bl, flushed);
+                        }
+                        if (bl.hits == 2 && s_liveBindConfirmed == 2 && s_liveBindConflicts == 0)
+                        {
+                            for (auto& kv : s_bindLayouts)
+                            {
+                                if (!kv.second.ready && !kv.second.conflict && kv.second.hits == 1)
+                                {
+                                    kv.second.ready = true;
+                                    ++s_liveBindLayouts;
+                                    AheadFlushBindWaitLocked(kv.first, kv.second, flushed);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (bl.ready) { bl.ready = false; --s_liveBindLayouts; }
+                        bl.conflict = true;
+                        ++s_liveBindConflicts;
+                        auto wit = s_bindWait.find(bindHash);
+                        if (wit != s_bindWait.end())
+                        {
+                            for (auto& pg : wit->second)
+                                s_bindWaitBytes = s_bindWaitBytes >= pg.code.size() ? s_bindWaitBytes - pg.code.size() : 0;
+                            s_bindWait.erase(wit);
+                        }
+                    }
+                }
+            }
+        }
+
+        bool cbsBad = s_liveConflicts > s_liveConfirmed + 4;
+        bool bindBad = s_liveBindTotalHits == 0 || (s_liveBindConflicts > s_liveBindConfirmed + 4);
+        if (s_aheadLiveOnly && cbsBad && bindBad)
+        {
+            stopLive = (InterlockedExchange(&s_aheadStop, 1) == 0);
+            if (stopLive) { s_bindWait.clear(); s_bindWaitBytes = 0; cbvConf = s_liveConflicts; bindConf = s_liveBindConflicts; }
+        }
+
+        bool cbsReady = s_liveConfirmed >= 1 && s_liveTotalHits >= 4 && s_liveConflicts <= s_liveConfirmed;
+        bool bindReady = s_liveBindConfirmed >= 1 && s_liveBindTotalHits >= 4 && s_liveBindConflicts <= s_liveBindConfirmed;
+        startLive = !s_ahead && !s_aheadStop && !s_liveStarted && (s_async || s_aheadWant) && (cbsReady || bindReady);
     }
     ReleaseSRWLockExclusive(&s_aheadLock);
 
+    if (!flushed.empty() && !s_aheadStop)
+    {
+        AcquireSRWLockExclusive(&s_abLock);
+        for (int idx : flushed) s_guessQueue.push_back(idx);
+        ReleaseSRWLockExclusive(&s_abLock);
+        WakeAllConditionVariable(&s_abCv);
+    }
     if (stopLive)
     {
         WakeAllConditionVariable(&s_abCv);
-        PLOG("AHEAD (live compute): stopped - this engine's compute root signatures vary per shader (%d conflicts)", s_liveConflicts);
+        PLOG("AHEAD (live compute): stopped - this engine's compute root signatures vary per shader (%d cbv / %d binding conflicts)", cbvConf, bindConf);
     }
     else if (startLive) AheadStartLive();
 }

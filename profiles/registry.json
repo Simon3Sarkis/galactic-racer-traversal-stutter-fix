@@ -1,5 +1,5 @@
 {
-  "version": "0.6.5",
+  "version": "0.6.6",
   "games": [
     {
       "id": "star-wars-galactic-racer",
@@ -256,6 +256,31 @@
       "recipesFile": null,
       "githubRepo": "Simon3Sarkis/glidepath",
       "notes": "Installs as dxgi.dll (the game ignores winmm.dll and version.dll). Zeroed GPU/upload pooling, stand-in shaders, and live compute build-ahead remove both cold-boot shader and streaming stutters."
+    },
+    {
+      "id": "ff7-rebirth",
+      "name": "FINAL FANTASY VII REBIRTH",
+      "engine": "UE4",
+      "exeName": "ff7rebirth_.exe",
+      "relativeBinDir": "End\\Binaries\\Win64",
+      "folderHints": [
+        "FINAL FANTASY VII REBIRTH"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "FF7Rebirth-OptionB.ini",
+      "variants": [
+        {
+          "label": "Stand-in shaders + live compute (recommended)",
+          "file": "FF7Rebirth-OptionB.ini"
+        },
+        {
+          "label": "Standard (no stand-ins)",
+          "file": "FF7Rebirth.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Stand-in shaders (including blended VFX, volumetric fog, decals and UI), live DXIL compute build-ahead, and DX12 resource pooling eliminate cold-boot gameplay shader stutters."
     }
   ]
 }
