@@ -366,9 +366,10 @@ public class ScanService
         }
         g.Engine = facts.Engine;
         g.Api = facts.Api;
-        bool winmm = facts.Imports.Contains("winmm.dll"), version = facts.Imports.Contains("version.dll");
-        g.ProxyDll = winmm ? "winmm.dll" : version ? "version.dll" : "winmm.dll";
-        g.ProxyImported = winmm || version;
+        bool winmm = facts.Imports.Contains("winmm.dll"), version = facts.Imports.Contains("version.dll"),
+             dinput8 = facts.Imports.Contains("dinput8.dll"), dxgi = facts.Imports.Contains("dxgi.dll");
+        g.ProxyDll = winmm ? "winmm.dll" : version ? "version.dll" : dinput8 ? "dinput8.dll" : dxgi ? "dxgi.dll" : "winmm.dll";
+        g.ProxyImported = winmm || version || dinput8 || dxgi;
         g.AntiCheat = FindAntiCheat(g.InstallDir, Path.GetDirectoryName(g.ExePath)!);
     }
 

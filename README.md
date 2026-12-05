@@ -108,8 +108,8 @@ Uninstalling from the Manager removes only Glidepath's own files. A Glidepath DL
 written over another mod's file of the same name.
 
 **Manual install** (without the Manager): copy `glidepath.dll` next to the game's `.exe`
-and rename it `winmm.dll` (for Galactic Racer and Stellar Blade: `version.dll`), then copy
-the game's profile from `profiles/` there as `glidepath.ini`.
+and rename it `winmm.dll` (for Galactic Racer and Stellar Blade: `version.dll`; for WILD
+HEARTS: `dxgi.dll`), then copy the game's profile from `profiles/` there as `glidepath.ini`.
 
 ## Games with a ready-made profile
 
@@ -124,10 +124,10 @@ the game's profile from `profiles/` there as `glidepath.ini`.
 | The First Berserker: Khazan | Unreal Engine 4 |
 | RESIDENT EVIL 4 (Remake) | RE Engine |
 | CONTROL Resonant | Northlight |
+| WILD HEARTS | Katana Engine |
 
 Other DirectX 12 games show up in the library by themselves and get a general setup (if
-one is missing, use **+** and pick its `.exe`). **WILD HEARTS** still uses its own 0.6.0 download for now
-([wild-hearts-stutter-fix](https://github.com/Simon3Sarkis/wild-hearts-stutter-fix)).
+one is missing, use **+** and pick its `.exe`).
 
 Games with anti-tamper protection that stops foreign DLLs (for example PRAGMATA) can't use
 it. Don't use mods in online modes that forbid them.

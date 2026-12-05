@@ -1,5 +1,5 @@
 {
-  "version": "0.6.3",
+  "version": "0.6.4",
   "games": [
     {
       "id": "star-wars-galactic-racer",
@@ -231,6 +231,31 @@
       "recipesFile": null,
       "githubRepo": "Simon3Sarkis/glidepath",
       "notes": "Upload and readback buffers made while playing come from Glidepath's pools; screen buffers and not-resident memory are pooled too."
+    },
+    {
+      "id": "wild-hearts",
+      "name": "WILD HEARTS",
+      "engine": "Katana",
+      "exeName": "WILD HEARTS.exe",
+      "relativeBinDir": "00_game\\target_origin\\ex",
+      "folderHints": [
+        "WILD HEARTS"
+      ],
+      "proxyDll": "dxgi.dll",
+      "defaultProfile": "WildHearts-OptionB.ini",
+      "variants": [
+        {
+          "label": "Stand-in shaders + live compute (recommended)",
+          "file": "WildHearts-OptionB.ini"
+        },
+        {
+          "label": "Standard (no stand-ins)",
+          "file": "WildHearts.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Installs as dxgi.dll (the game ignores winmm.dll and version.dll). Zeroed GPU/upload pooling, stand-in shaders, and live compute build-ahead remove both cold-boot shader and streaming stutters."
     }
   ]
 }

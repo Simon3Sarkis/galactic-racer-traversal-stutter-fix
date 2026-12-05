@@ -164,24 +164,27 @@ public class GameDiscoveryService
         return results.OrderBy(g => g.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
     }
 
+    static readonly string[] AllProxyDlls = { "winmm.dll", "version.dll", "dinput8.dll", "dxgi.dll" };
+
     public void RefreshGameStatus(GameEntry g, HardwareInfo hw, Dictionary<string, WarmRecord> warmRecords)
     {
         string proxyPath = Path.Combine(g.BinDir, g.ProxyDll);
-        string altProxy = g.ProxyDll.Equals("winmm.dll", StringComparison.OrdinalIgnoreCase) ? "version.dll" : "winmm.dll";
-        string altPath = Path.Combine(g.BinDir, altProxy);
         string iniPath = Path.Combine(g.BinDir, "glidepath.ini");
         string logPath = Path.Combine(g.BinDir, "glidepath.log");
         string pipePath = Path.Combine(g.BinDir, "glidepath_pipelines.bin");
 
-        bool proxyOurs = File.Exists(proxyPath) && IniService.IsGlidepathDll(proxyPath);
-        bool altOurs = File.Exists(altPath) && IniService.IsGlidepathDll(altPath);
-        g.IsInstalled = (proxyOurs || altOurs) && File.Exists(iniPath);
+        var oursList = AllProxyDlls
+            .Select(name => (name, path: Path.Combine(g.BinDir, name)))
+            .Where(x => File.Exists(x.path) && IniService.IsGlidepathDll(x.path))
+            .ToList();
+        bool proxyOurs = oursList.Any(x => x.name.Equals(g.ProxyDll, StringComparison.OrdinalIgnoreCase));
+        g.IsInstalled = oursList.Count > 0 && File.Exists(iniPath);
         g.HasRecipesInstalled = File.Exists(Path.Combine(g.BinDir, "glidepath_recipes.bin"));
 
         string version = "";
         if (g.IsInstalled)
         {
-            string dll = proxyOurs ? proxyPath : altPath;
+            string dll = proxyOurs ? proxyPath : oursList[0].path;
             // The log's first line names the version that last ran - right unless the DLL was replaced since.
             if (File.Exists(logPath) && File.GetLastWriteTimeUtc(logPath) >= File.GetLastWriteTimeUtc(dll))
             {
@@ -216,13 +219,14 @@ public class GameDiscoveryService
         else { g.CacheDetail = $"Prepared for driver {warm.DriverVersion} on {warm.WarmedAtUtc.ToLocalTime():d MMM yyyy}."; g.NeedsRebake = false; }
 
         g.Conflicts.Clear();
-        if (proxyOurs && altOurs)
-            g.Conflicts.Add($"Glidepath is installed twice (as winmm.dll and as version.dll). Remove one of them.");
+        if (oursList.Count > 1)
+            g.Conflicts.Add($"Glidepath is installed more than once ({string.Join(", ", oursList.Select(x => x.name))}). Click Update or remove the extra one.");
         else if (File.Exists(proxyPath) && !proxyOurs)
             g.Conflicts.Add($"Another mod already uses {g.ProxyDll} in this folder, so Glidepath can't be installed under that name.");
         if (File.Exists(Path.Combine(g.BinDir, "d3d12.dll")))
             g.Conflicts.Add("Another DirectX 12 mod (d3d12.dll, such as OptiScaler) is in this folder. Keep 'Load DirectX 12 early' off.");
-        if (File.Exists(Path.Combine(g.BinDir, "dxgi.dll")))
+        string dxgiPath = Path.Combine(g.BinDir, "dxgi.dll");
+        if (File.Exists(dxgiPath) && !IniService.IsGlidepathDll(dxgiPath))
             g.Conflicts.Add("A dxgi.dll mod (such as ReShade or Special K) is in this folder. It usually works alongside Glidepath.");
     }
 

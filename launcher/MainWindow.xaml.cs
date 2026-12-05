@@ -361,7 +361,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (g.HasAntiCheat)
             list.Add($"This game uses {g.AntiCheat}. Anti-cheat may stop Glidepath from loading, and adding files to an online game can get your account banned. Only use it where the game allows mods, such as offline modes.");
         if (g.IsScanned && !g.ProxyImported)
-            list.Add($"This game's program doesn't load winmm.dll or version.dll, the two names Glidepath can use. It may never start Glidepath. Check for a glidepath.log in the game folder after playing.");
+            list.Add($"This game's program doesn't load winmm.dll, version.dll, dinput8.dll or dxgi.dll, the names Glidepath can use. It may never start Glidepath. Check for a glidepath.log in the game folder after playing.");
         if (g.IsScanned && g.CanUseGlidepath && !g.HasProfile)
             list.Add($"There's no ready-made setup for this game yet, so it gets the general {(g.Engine.StartsWith("UE") ? "Unreal Engine " : g.Api == "D3D11" ? "" : "DirectX 12 ")}setup. If it misbehaves, uninstall it from the ⋯ menu.");
         list.AddRange(g.Conflicts);

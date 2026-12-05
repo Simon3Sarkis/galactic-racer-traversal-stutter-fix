@@ -142,6 +142,13 @@ public class IniService
             throw new IOException($"{game.ProxyDll} in this game's folder belongs to another mod. Remove or rename it first, " +
                                   "or install Glidepath under a different name.");
         File.Copy(_paths.CoreDll, targetDll, true);
+        // Clean up any leftover Glidepath-owned proxy DLLs under other names so only game.ProxyDll remains
+        foreach (string other in new[] { "winmm.dll", "version.dll", "dinput8.dll", "dxgi.dll" })
+        {
+            if (other.Equals(game.ProxyDll, StringComparison.OrdinalIgnoreCase)) continue;
+            string p = Path.Combine(game.BinDir, other);
+            if (File.Exists(p) && IsGlidepathDll(p)) File.Delete(p);
+        }
 
         string targetIni = IniPath(game);
         if (overwriteIni || !File.Exists(targetIni))
@@ -159,7 +166,7 @@ public class IniService
 
     public void Uninstall(GameEntry game, bool deletePipelinesCache)
     {
-        foreach (string dll in new[] { game.ProxyDll, "winmm.dll", "version.dll" }.Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (string dll in new[] { game.ProxyDll, "winmm.dll", "version.dll", "dinput8.dll", "dxgi.dll" }.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             string p = Path.Combine(game.BinDir, dll);
             if (File.Exists(p) && IsGlidepathDll(p)) File.Delete(p);   // never someone else's DLL
