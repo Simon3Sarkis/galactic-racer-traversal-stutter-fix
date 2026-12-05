@@ -165,7 +165,7 @@ public class IniService
             if (File.Exists(p) && IsGlidepathDll(p)) File.Delete(p);   // never someone else's DLL
         }
         foreach (string f in new[] { "glidepath.ini", "glidepath_recipes.bin", "glidepath.log", "glidepath.last-launch.log",
-                                     "glidepath_hitches.txt", "glidepath_marks.txt" })
+                                     "glidepath_hitches.txt", "glidepath_marks.txt", "glidepath.ini.before-optimize" })
         {
             string p = Path.Combine(game.BinDir, f);
             if (File.Exists(p)) File.Delete(p);

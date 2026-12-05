@@ -1473,26 +1473,42 @@ struct SubSlot { SubBlock* block; UINT first, pages; };
 // VRAM filling up and stutter.
 static const double SUB_AUTO_SHARE = 0.30;
 static const int    SUB_AUTO_MIN_MB = 1024, SUB_AUTO_MAX_MB = 16384;
+// GLIDEPATH 0.6.1: small cards. Below 6 GB of budget (4-6 GB cards) the floor is 512 MB, so the
+// pools never take a quarter of the card before the game has loaded anything.
+static const int    SUB_SMALL_MIN_MB = 512, SUB_SMALL_BUDGET_MB = 6144;
 static char g_autoPoolNote[160] = "";
+static char g_smallCardNote[200] = "";
 
-static int SubAutoPoolMB()
+// Windows' video memory budget for the game in MB, 0 when it can't be read.
+// [Advanced] TestBudgetMB (testing only, not in the Manager): pool sizing acts as if the card's
+// budget were this small, to try the small-card settings on a big card.
+static int SubBudgetMB()
 {
     OpenAdapter();
     DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
-    if (!MemoryInfo(true, m) || !m.Budget)
+    int budget = MemoryInfo(true, m) && m.Budget ? (int)(m.Budget >> 20) : 0;
+    int test = GetPrivateProfileIntA("Advanced", "TestBudgetMB", 0, g_files.iniPath);
+    if (test > 0 && (!budget || test < budget)) budget = test;
+    return budget;
+}
+
+static int SubAutoPoolMB()
+{
+    int budget = SubBudgetMB();
+    if (!budget)
     {
         _snprintf_s(g_autoPoolNote, sizeof(g_autoPoolNote), _TRUNCATE, "the card's budget isn't known - 4096 MB");
         return 4096;
     }
-    int budget = (int)(m.Budget >> 20);
     // Keep 8-12 GB cards conservative (30%); give 16 GB (40%) and 20+ GB (50%) room so DEFAULT
     // doesn't cap out mid-playtime. The 80% / 85% budget guard and 10 s empty-block return still apply.
     double share = budget > 18432 ? 0.50 : budget > 12288 ? 0.40 : SUB_AUTO_SHARE;
     int mb = (int)(budget * share);
-    if (mb < SUB_AUTO_MIN_MB) mb = SUB_AUTO_MIN_MB;
+    int floorMB = budget < SUB_SMALL_BUDGET_MB ? SUB_SMALL_MIN_MB : SUB_AUTO_MIN_MB;
+    if (mb < floorMB) mb = floorMB;
     if (mb > SUB_AUTO_MAX_MB) mb = SUB_AUTO_MAX_MB;
     _snprintf_s(g_autoPoolNote, sizeof(g_autoPoolNote), _TRUNCATE, "%d MB = %.0f%% of a %d MB budget (%d-%d MB)",
-                mb, share * 100, budget, SUB_AUTO_MIN_MB, SUB_AUTO_MAX_MB);
+                mb, share * 100, budget, floorMB, SUB_AUTO_MAX_MB);
     return mb;
 }
 
@@ -1503,10 +1519,29 @@ static void SubSetupPools()
     // GLIDEPATH 0.5.3: ZEROED uses smaller 32 MB blocks (bump-allocated, never reused until empty):
     // a single long-lived 64 KB buffer in a 128-256 MB block stranded 700+ MB of dead VRAM in RE4.
     // 32 MB still fits every resource up to 16 MB while cutting stranded VRAM 4x-8x and recycling fast.
-    int zeroedBlockMB = g_cfg.blockMB < 32 ? g_cfg.blockMB : 32;
+    // GLIDEPATH 0.6.1: small cards. Under 5 GB of budget (4 GB cards) blocks are at most 128 MB;
+    // under 9 GB (8 GB cards and smaller) the blocks made at startup take at most a third of the
+    // DEFAULT cap, so the game keeps its memory for loading. Bigger cards keep the settings as set.
+    int blockMB = g_cfg.blockMB, prewarm = g_cfg.prewarmBlocks;
+    g_smallCardNote[0] = 0;
+    if (int budget = SubBudgetMB())
+    {
+        if (budget < 5120 && blockMB > 128) blockMB = 128;
+        if (budget < 9216 && blockMB > 0)
+        {
+            int most = defaultMaxMB / 3 / blockMB;
+            if (most < 1) most = 1;
+            if (prewarm > most) prewarm = most;
+        }
+        if (blockMB != g_cfg.blockMB || prewarm != g_cfg.prewarmBlocks)
+            _snprintf_s(g_smallCardNote, sizeof(g_smallCardNote), _TRUNCATE,
+                        "setup: small card (%d MB budget): DEFAULT blocks %d MB (BlockMB %d), %d made at startup (PrewarmBlocks %d)",
+                        budget, blockMB, g_cfg.blockMB, prewarm, g_cfg.prewarmBlocks);
+    }
+    int zeroedBlockMB = blockMB < 32 ? blockMB : 32;
     struct { const char* name; D3D12_HEAP_TYPE type; D3D12_HEAP_FLAGS flags; int blockMB, maxMB, prewarm; } def[POOL_COUNT] = {
         { "DEFAULT",  D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-          g_cfg.blockMB, defaultMaxMB, g_cfg.prewarmBlocks },
+          blockMB, defaultMaxMB, prewarm },
         { "UPLOAD",   D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.maxHostPoolMB, 1 },
         { "READBACK", D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -2507,6 +2542,7 @@ static void SubPrewarm(ID3D12Device* dev)
         (int)(g_sub.pools[POOL_DEFAULT].maxResource / 1024), (int)(g_sub.pools[POOL_UPLOAD].maxResource / 1024),
         (int)(g_sub.pools[POOL_DEFAULT].maxBlocks * (g_sub.pools[POOL_DEFAULT].blockBytes >> 20)), g_cfg.maxHostPoolMB);
     if (!g_cfg.maxPoolMB) Log("setup: GPU pool cap automatic (MaxPoolMB = 0): %s", g_autoPoolNote);
+    if (g_smallCardNote[0]) Log("%s", g_smallCardNote);
     if (g_pt.v) { dev->AddRef(); if ((t = CreateThread(NULL, 0, PoolTestTimer, dev, 0, NULL))) CloseHandle(t); else dev->Release(); }
 }
 

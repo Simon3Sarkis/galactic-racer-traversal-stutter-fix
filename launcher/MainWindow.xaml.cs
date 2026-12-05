@@ -321,6 +321,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         MenuUninstall.IsEnabled = g.IsInstalled;
         MenuRemoveGame.Visibility = g.IsCustom ? Visibility.Visible : Visibility.Collapsed;
         ConflictList.ItemsSource = Warnings(g);
+        CheckCrashAfterOptimize(g);
         NotInstalledNote.Visibility = g.IsInstalled ? Visibility.Collapsed : Visibility.Visible;
 
         var setups = g.Spec?.Variants.Count > 0
@@ -977,6 +978,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         string iniPath = IniService.IniPath(g);
         _optimizeBackup = (iniPath, File.Exists(iniPath) ? File.ReadAllText(iniPath) : null);
+        string? beforeText = _optimizeBackup.Value.Text;
 
         var lines = plan.Changes.Select(c => c.Line).ToList();
         if (plan.EnginePreset != null && EngineCard.Visibility != Visibility.Visible)
@@ -1013,6 +1015,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         TxtOptimizeTips.Visibility = plan.Tips.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         BtnOptimizeUndo.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
         if (!changed) _optimizeBackup = null;
+        else if (beforeText != null)
+        {
+            // kept on disk until a long session proves the new settings, so a crash can still be undone
+            try { File.WriteAllText(OptimizeBackupPath(g), beforeText, new System.Text.UTF8Encoding(false)); } catch { }
+        }
+        OptimizeCrashBanner.Visibility = Visibility.Collapsed;
         OptimizeCard.Visibility = Visibility.Visible;
         TabSettings.IsSelected = true;
     }
@@ -1027,9 +1035,68 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         catch (Exception ex) { ShowError("Couldn't undo: " + ex.Message); return; }
         _optimizeBackup = null;
+        DeleteOptimizeBackup(_game);
         OptimizeCard.Visibility = Visibility.Collapsed;
         LoadSettings();
         ShowToast("The settings are back to how they were.");
+    }
+
+    // ---- crash after Optimize: the settings from before are kept beside glidepath.ini
+
+    static string OptimizeBackupPath(GameEntry g) => IniService.IniPath(g) + ".before-optimize";
+
+    static void DeleteOptimizeBackup(GameEntry g)
+    {
+        try { File.Delete(OptimizeBackupPath(g)); } catch { }
+    }
+
+    /// <summary>
+    /// After Optimize: a GPU crash report written since then offers the old settings back; a session
+    /// of 5 minutes or more without one shows the new settings work, and the backup is dropped.
+    /// </summary>
+    void CheckCrashAfterOptimize(GameEntry g)
+    {
+        OptimizeCrashBanner.Visibility = Visibility.Collapsed;
+        string backup = OptimizeBackupPath(g);
+        if (!g.IsInstalled || !File.Exists(backup)) return;
+        try
+        {
+            DateTime since = File.GetLastWriteTime(backup);
+            var crash = new DirectoryInfo(g.BinDir).EnumerateFiles("glidepath_crash_*.log")
+                .Where(f => f.LastWriteTime > since).OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
+            if (crash != null)
+            {
+                TxtOptimizeCrashTitle.Text = "The game crashed after Optimize";
+                TxtOptimizeCrashBody.Text = $"The graphics card stopped responding on {crash.LastWriteTime:dddd d MMMM, HH:mm}, after Optimize changed the settings. " +
+                                            "The new settings may be the cause. Put back the settings from before, or keep these if the crash had another cause.";
+                OptimizeCrashBanner.Visibility = Visibility.Visible;
+                return;
+            }
+            string log = Path.Combine(g.BinDir, "glidepath.log");
+            if (File.Exists(log) && File.GetLastWriteTime(log) > since && LogParserService.Parse(g.BinDir).StatsWindows.Count >= 10)
+                DeleteOptimizeBackup(g);
+        }
+        catch { }
+    }
+
+    void OptimizeCrashRestore_Click(object sender, RoutedEventArgs e)
+    {
+        if (_game == null) return;
+        string backup = OptimizeBackupPath(_game);
+        try { File.Copy(backup, IniService.IniPath(_game), true); }
+        catch (Exception ex) { ShowError("Couldn't put the old settings back: " + ex.Message); return; }
+        DeleteOptimizeBackup(_game);
+        _optimizeBackup = null;
+        OptimizeCrashBanner.Visibility = Visibility.Collapsed;
+        OptimizeCard.Visibility = Visibility.Collapsed;
+        LoadSettings();
+        ShowToast("The settings from before Optimize are back.");
+    }
+
+    void OptimizeCrashKeep_Click(object sender, RoutedEventArgs e)
+    {
+        if (_game != null) DeleteOptimizeBackup(_game);
+        OptimizeCrashBanner.Visibility = Visibility.Collapsed;
     }
 
     void OptimizeClose_Click(object sender, RoutedEventArgs e) { OptimizeCard.Visibility = Visibility.Collapsed; _optimizeBackup = null; }

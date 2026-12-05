@@ -50,15 +50,49 @@ public static class OptimizerService
             Want("Advanced", "Logging", "2", "lists each stutter and its cause, so the next optimize can use it");
         if (g.HasRecipesInstalled) Want("Shaders", "Ahead", "1", "this game has a recipe file: its shaders are built while levels load");
 
-        // ---- this PC
-        bool smallVram = hw.VramMB > 0 && hw.VramMB < 7800;
-        bool smallRam = hw.RamMB > 0 && hw.RamMB < 15000;
-        if (smallVram)
+        // ---- this PC: never raise a limit that's already lower (0 counts as automatic, i.e. higher)
+        void WantAtMost(string section, string key, int value, string reason)
         {
-            Want("Fix", "PrewarmBlocks", "2", $"{hw.VramMB / 1024.0:F0} GB of video memory: fewer blocks made ahead of time");
-            Want("Fix", "MaxPoolMB", "1536", "keeps Glidepath's spare video memory small on this card");
+            if (int.TryParse(Get(ini, section, key), out int cur) && cur > 0 && cur <= value) return;
+            Want(section, key, value.ToString(), reason);
         }
-        if (smallRam) Want("Fix", "MaxHostPoolMB", "256", $"{hw.RamMB / 1024.0:F0} GB of memory: a smaller upload pool");
+        double vramGb = hw.VramMB / 1024.0, ramGb = hw.RamMB / 1024.0;
+        if (hw.VramMB > 0 && hw.VramMB < 5000)          // 4 GB cards
+        {
+            WantAtMost("Fix", "BlockMB", 128, $"{vramGb:F0} GB of video memory: smaller blocks, so less sits unused");
+            WantAtMost("Fix", "PrewarmBlocks", 1, "only one block made at startup, the game needs the memory to load");
+            WantAtMost("Fix", "MaxPoolMB", 768, "keeps Glidepath's spare video memory small on this card");
+        }
+        else if (hw.VramMB > 0 && hw.VramMB < 7000)     // 6 GB cards
+        {
+            WantAtMost("Fix", "BlockMB", 128, $"{vramGb:F0} GB of video memory: smaller blocks, so less sits unused");
+            WantAtMost("Fix", "PrewarmBlocks", 1, "only one block made at startup, the game needs the memory to load");
+            WantAtMost("Fix", "MaxPoolMB", 1024, "keeps Glidepath's spare video memory small on this card");
+        }
+        else if (hw.VramMB > 0 && hw.VramMB < 9000)     // 8 GB cards
+        {
+            WantAtMost("Fix", "PrewarmBlocks", 2, $"{vramGb:F0} GB of video memory: fewer blocks made ahead of time");
+            WantAtMost("Fix", "MaxPoolMB", 1536, "keeps Glidepath's spare video memory small on this card");
+        }
+        if (hw.RamMB > 0 && hw.RamMB < 15000)           // 8-12 GB of RAM
+        {
+            WantAtMost("Fix", "MaxHostPoolMB", 256, $"{ramGb:F0} GB of memory: a smaller upload pool");
+            WantAtMost("Shaders", "MaxHeld", 15000, $"{ramGb:F0} GB of memory: fewer prepared shaders kept at once");
+        }
+        else if (hw.RamMB > 0 && hw.RamMB < 20000)      // 16 GB of RAM
+        {
+            WantAtMost("Fix", "MaxHostPoolMB", 512, $"{ramGb:F0} GB of memory: a smaller upload pool");
+            WantAtMost("Shaders", "MaxHeld", 30000, $"{ramGb:F0} GB of memory: fewer prepared shaders kept at once");
+        }
+        if (hw.LogicalProcessors > 0 && hw.LogicalProcessors < 12)
+        {
+            // a thread count set by hand can take most of a small CPU: automatic leaves it to the game
+            int third = Math.Max(1, hw.LogicalProcessors / 3);
+            foreach (var (key, label) in new[] { ("PreloadThreads", "preparing shaders"), ("AheadThreads", "building ahead"),
+                                                  ("AheadScanThreads", "finding shaders"), ("AsyncThreads", "stand-in builds") })
+                if (int.TryParse(Get(ini, "Shaders", key), out int n) && n > third)
+                    Want("Shaders", key, "0", $"{hw.LogicalProcessors} CPU threads: automatic leaves the game enough of them for {label}");
+        }
         if (hw.IsDualCcdX3D && Get(ini, "Advanced", "CacheCores") == "0")
             Want("Advanced", "CacheCores", "auto", $"{hw.CpuName.Replace(" Processor", "")} has two dies: games run fastest on the one with the extra cache");
         if (Get(ini, "Shaders", "Async") == "1" && int.TryParse(Get(ini, "Shaders", "AsyncMaxQueue"), out int aq) && aq > 256)

@@ -114,8 +114,8 @@ public static class SettingCatalog
             "More blocks are added automatically as needed.",
             SettingKind.Number, "4", Advanced: true, Min: 0, Max: 16, Unit: "blocks"),
         new(GMemory, "Fix", "MaxPoolMB", "Pool size limit",
-            "The most graphics memory the pool may hold. 0 = automatic: up to 40% of what Windows gives the game, " +
-            "and it never grows once the card is 90% full.\n\nOnly set a number if the game runs out of video memory.",
+            "The most graphics memory the pool may hold. 0 = automatic: 30% of what Windows gives the game (40% from " +
+            "12 GB, 50% from 18 GB; at least 512 MB on cards under 6 GB), and it never grows once the card is 90% full.\n\nOnly set a number if the game runs out of video memory.",
             SettingKind.Number, "0", Advanced: true, Min: 0, Max: 16384, Unit: "MB (0 = automatic)"),
         new(GMemory, "Fix", "MaxResourceKB", "Largest request pooled",
             "Requests bigger than this go to Windows as normal. Raise it to 131072 (128 MB) when pooling screen " +
@@ -169,17 +169,17 @@ public static class SettingCatalog
             "generation mod) is running, because they crashed together in testing. Turn this on only to test.",
             SettingKind.Toggle, "0", Advanced: true, Experimental: true),
         new(GShaders, "Shaders", "PreloadThreads", "CPU threads for preparing shaders",
-            "How many CPU threads prepare remembered shaders at startup. 0 = automatic.",
+            "How many CPU threads prepare remembered shaders at startup. 0 = automatic (4, or fewer on a CPU with under 12 threads).",
             SettingKind.Number, "0", Advanced: true, Min: 0, Max: 64, Unit: "threads (0 = automatic)"),
         new(GShaders, "Shaders", "AheadThreads", "CPU threads for building ahead",
-            "How many CPU threads build shaders ahead of the game. 0 = automatic.",
+            "How many CPU threads build shaders ahead of the game. 0 = automatic (all but two, or a third of the CPU when it has under 12 threads).",
             SettingKind.Number, "0", Advanced: true, Min: 0, Max: 64, Unit: "threads (0 = automatic)"),
         new(GShaders, "Shaders", "AheadScanThreads", "CPU threads for finding shaders",
             "How many threads search the game's memory for shaders while a level loads. Fewer threads disturb " +
-            "the game less; more find shaders sooner.",
-            SettingKind.Number, "8", Advanced: true, Min: 1, Max: 32, Unit: "threads"),
+            "the game less; more find shaders sooner. 0 = automatic (8, or fewer on a CPU with under 12 threads).",
+            SettingKind.Number, "0", Advanced: true, Min: 0, Max: 32, Unit: "threads (0 = automatic)"),
         new(GShaders, "Shaders", "AsyncThreads", "CPU threads for stand-in builds",
-            "How many CPU threads build the real shaders behind stand-ins. 0 = automatic (all but two).",
+            "How many CPU threads build the real shaders behind stand-ins. 0 = automatic (all but two, or a third of the CPU when it has under 12 threads).",
             SettingKind.Number, "0", Advanced: true, Min: 0, Max: 64, Unit: "threads (0 = automatic)"),
         new(GShaders, "Shaders", "AsyncMaxQueue", "Most stand-ins at once",
             "If a loading burst asks for more new shaders than this, the extra ones are built the normal way.",

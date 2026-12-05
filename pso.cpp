@@ -676,6 +676,7 @@ static DWORD WINAPI PreloadWorker(LPVOID)
 }
 
 static DWORD UsableProcessors(DWORD all);
+static int AutoThreads(int share, int lo, int hi);
 
 static DWORD WINAPI PreloadStart(LPVOID)
 {
@@ -697,7 +698,7 @@ static DWORD WINAPI PreloadStart(LPVOID)
         Sleep(100);
     }
     Sleep(PRELOAD_EXTRA_WAIT_MS);
-    int n = s_cfg.threads > 0 ? s_cfg.threads : 4;
+    int n = s_cfg.threads > 0 ? s_cfg.threads : AutoThreads(4, 4, 4);   // 16+ threads: 4, 8: 2, 4-6: 1
     s_preTotal = (LONG)s_work.size();
     s_preRunning = n;
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
@@ -1682,6 +1683,19 @@ static DWORD UsableProcessors(DWORD all)
     return n < all ? n : all;
 }
 
+// GLIDEPATH 0.6.1: automatic thread counts that leave a small CPU to the game. From 12 logical
+// processors up, big = the count used before (all but two, within [lo, hi]); below that a
+// background job takes at most one processor in 'share' (4 or 6 logical processors: 1 thread).
+static int AutoThreads(int share, int lo, int hi)
+{
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    int usable = (int)UsableProcessors(si.dwNumberOfProcessors);
+    int n = usable >= 12 ? usable - 2 : usable / share;
+    if (usable >= 12 && n < lo) n = lo;
+    if (n > hi) n = hi;
+    return n < 1 ? 1 : n;
+}
+
 static bool SafeCopy(BYTE* dst, const BYTE* src, size_t n)
 {
     __try { memcpy(dst, src, n); return true; }
@@ -2229,16 +2243,10 @@ static void AheadInit(const char* ini, const char* dir)
     s_aheadDump = GetPrivateProfileIntA("Shaders", "AheadDump", 0, ini) ? 1 : 0;
     _snprintf_s(s_aheadDumpPath, sizeof(s_aheadDumpPath), _TRUNCATE, "%sglidepath_badcopies.bin", dir);
     if (s_aheadDump) DeleteFileA(s_aheadDumpPath);
-    s_aheadScanThreads = GetPrivateProfileIntA("Shaders", "AheadScanThreads", 8, ini);
-    if (s_aheadScanThreads < 1 || s_aheadScanThreads > 32) s_aheadScanThreads = 8;
+    s_aheadScanThreads = GetPrivateProfileIntA("Shaders", "AheadScanThreads", 0, ini);   // 0 = automatic
+    if (s_aheadScanThreads < 1 || s_aheadScanThreads > 32) s_aheadScanThreads = AutoThreads(4, 8, 8);   // 12+: 8, 8: 2, 4-6: 1
     if (s_aheadThreads <= 0 || s_aheadThreads > 64)
-    {
-        SYSTEM_INFO si; GetSystemInfo(&si);
-        DWORD usable = UsableProcessors(si.dwNumberOfProcessors);
-        s_aheadThreads = (int)usable - 2;
-        if (s_aheadThreads < 4) s_aheadThreads = 4;
-        if (s_aheadThreads > 16) s_aheadThreads = 16;
-    }
+        s_aheadThreads = AutoThreads(3, 4, 16);   // 12+: all but two (4-16), 8: 2, 6: 2, 4: 1
     char path[MAX_PATH]; _snprintf_s(path, sizeof(path), _TRUNCATE, "%sglidepath_recipes.bin", dir);
     FILE* f = NULL;
     if (fopen_s(&f, path, "rb") || !f) { PLOG("AHEAD: on, but there is no glidepath_recipes.bin - nothing to build ahead"); s_ahead = 0; return; }
@@ -2333,12 +2341,8 @@ void PsoInit(const char* ini, const char* dir)
     s_asyncThreads = GetPrivateProfileIntA("Shaders", "AsyncThreads", 0, ini);
     if (s_asyncThreads <= 0 || s_asyncThreads > 64)
     {
-        // Fast stand-in compilation on empty/cold caches while leaving 2 threads for the game
-        SYSTEM_INFO si; GetSystemInfo(&si);
-        DWORD usable = UsableProcessors(si.dwNumberOfProcessors);
-        s_asyncThreads = (int)usable - 2;
-        if (s_asyncThreads < 4) s_asyncThreads = 4;
-        if (s_asyncThreads > 24) s_asyncThreads = 24;
+        // Fast stand-in compilation on empty/cold caches while leaving the game enough of the CPU
+        s_asyncThreads = AutoThreads(3, 4, 24);
     }
     s_asyncMaxQueue = GetPrivateProfileIntA("Shaders", "AsyncMaxQueue", 256, ini);
     s_asyncCompute = GetPrivateProfileIntA("Shaders", "AsyncCompute", 0, ini) ? 1 : 0;

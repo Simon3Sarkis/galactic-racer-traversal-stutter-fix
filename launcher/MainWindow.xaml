@@ -452,6 +452,28 @@
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
 
+                        <!-- The game crashed after Optimize: offer the settings from before -->
+                        <Border x:Name="OptimizeCrashBanner" Visibility="Collapsed" CornerRadius="8" Padding="14,10" Margin="0,0,0,10" BorderThickness="1"
+                                Background="{DynamicResource SystemFillColorCriticalBackgroundBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="&#xE783;" Style="{StaticResource IconText}" Margin="0,2,12,0" VerticalAlignment="Top"
+                                           Foreground="{DynamicResource SystemFillColorCriticalBrush}"/>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                    <TextBlock x:Name="TxtOptimizeCrashTitle" Style="{StaticResource SectionText}"/>
+                                    <TextBlock x:Name="TxtOptimizeCrashBody" Style="{StaticResource CaptionText}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <WrapPanel Grid.Column="2" VerticalAlignment="Center">
+                                    <Button Content="Put the old settings back" Style="{DynamicResource AccentButtonStyle}" Click="OptimizeCrashRestore_Click" Margin="0,0,8,0"/>
+                                    <Button Content="Keep these settings" Click="OptimizeCrashKeep_Click"/>
+                                </WrapPanel>
+                            </Grid>
+                        </Border>
+
                         <TabControl x:Name="GameTabs" Background="Transparent" BorderThickness="0" Padding="0" Margin="0,4,0,0">
                             <!-- ======== SETTINGS ======== -->
                             <TabItem x:Name="TabSettings" Header="Settings">
