@@ -36,11 +36,16 @@ The download comes with **Glidepath Manager**, a Windows app that does the setup
 - **Why it stuttered**: sorts every stutter of the last session by its cause (loading,
   shaders being built, graphics memory requests, video memory running out, waits on the
   driver or Windows, or the game's own code) and says for each whether Glidepath can fix
-  it, with a button for the setting that would help;
+  it, with a button for the setting that would help. It also spots **uneven frame
+  pacing** (frames that take quite different times one after another) and suggests a
+  frame rate limit at the rate the game holds 95% of the time, and sums up what the
+  **hitch recorder** saw (what the frame thread waited on, what kept the other threads busy);
 - **Optimize** (one click): sets the game's Glidepath settings for this PC (video memory,
   memory, processor) and for how the last session went, shows every change with its
   reason, and can undo it. Games with a tested setup keep their memory settings; those
-  changes are offered as suggestions instead;
+  changes are offered as suggestions instead. After your next session it compares it
+  with the last one before Optimize (lows, stutters per minute) and says whether the game
+  got smoother, with **Undo Optimize** right there;
 - **compares two sessions** (A/B test): play the same part twice with one setting
   changed and see which ran smoother and which settings differed, or compare the
   traversal fix on and off inside one session (switch it with F9 while playing);
@@ -51,7 +56,14 @@ The download comes with **Glidepath Manager**, a Windows app that does the setup
   32 GB of RAM or more). You can also edit the lines yourself;
 - **PC check**: reads the Windows and driver settings that matter for stutter (GPU
   scheduling, Game Mode, background recording, the driver's shader cache, page file,
-  memory) and explains each one. It only reads; the buttons open the Windows page;
+  memory), whether your games sit on a hard drive or an SSD, which graphics chip games
+  use on laptops with two, and how much video memory other programs already hold, and
+  explains each one. It only reads; the buttons open the Windows page;
+- **In-game stats panel** (In-game stats, off by default; F10 shows and hides it): GPU
+  load, temperature and power, video memory, CPU, RAM, frame rate, 1% and 0.1% lows, a
+  frame-time graph, Glidepath's memory pool, shaders built while playing and the last
+  stutter with its cause. Glidepath draws it itself, so it works where RivaTuner's
+  overlay doesn't, and next to it when both are on;
 - notices a **graphics driver update** and offers to prepare shaders for every game that
   needs it, in one go;
 - **Export report**: a zip with the logs, settings and last session for a bug report,
@@ -92,6 +104,7 @@ the game's profile from `profiles/` there as `glidepath.ini`.
 | Stellar Blade | Unreal Engine 4 |
 | The First Berserker: Khazan | Unreal Engine 4 |
 | RESIDENT EVIL 4 (Remake) | RE Engine |
+| CONTROL Resonant | Northlight |
 
 Other DirectX 12 games show up in the library by themselves and get a general setup (if
 one is missing, use **+** and pick its `.exe`). **WILD HEARTS** still uses its own 0.6.0 download for now
@@ -125,6 +138,11 @@ it. Don't use mods in online modes that forbid them.
   (8 bytes a frame; the last 20 sessions are kept) for the graph, lows and A/B compare.
 - **Hitch recorder** (`[Diagnostics] HitchRecorder`, off by default): for every hitch,
   writes what the game's busiest threads were doing to `glidepath_hitches.txt`.
+- **In-game stats panel** (`[Overlay] Overlay = 1`, or 2 to start hidden; `Key`,
+  `Position`, `Size`, `Font`): drawn by Glidepath on the game's own graphics queue right before
+  each Present, with the GPU numbers from NVIDIA's driver (nvml) or Windows' GPU counters.
+  When another overlay takes Present's code over (RivaTuner does), the panel moves to the
+  swap chain's vtable and runs ahead of it.
 - Logs every hitch to `glidepath.log` with its likely cause; **F9** switches the memory
   fix on and off while playing, **F8** marks a stutter in the log.
 

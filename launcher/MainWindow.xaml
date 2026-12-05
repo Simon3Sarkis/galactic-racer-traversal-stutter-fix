@@ -461,15 +461,15 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Text="&#xE783;" Style="{StaticResource IconText}" Margin="0,2,12,0" VerticalAlignment="Top"
+                                <TextBlock x:Name="OptimizeBannerIcon" Text="&#xE783;" Style="{StaticResource IconText}" Margin="0,2,12,0" VerticalAlignment="Top"
                                            Foreground="{DynamicResource SystemFillColorCriticalBrush}"/>
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
                                     <TextBlock x:Name="TxtOptimizeCrashTitle" Style="{StaticResource SectionText}"/>
                                     <TextBlock x:Name="TxtOptimizeCrashBody" Style="{StaticResource CaptionText}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <WrapPanel Grid.Column="2" VerticalAlignment="Center">
-                                    <Button Content="Put the old settings back" Style="{DynamicResource AccentButtonStyle}" Click="OptimizeCrashRestore_Click" Margin="0,0,8,0"/>
-                                    <Button Content="Keep these settings" Click="OptimizeCrashKeep_Click"/>
+                                    <Button x:Name="BtnOptimizeRestore" Content="Put the old settings back" Style="{DynamicResource AccentButtonStyle}" Click="OptimizeCrashRestore_Click" Margin="0,0,8,0"/>
+                                    <Button x:Name="BtnOptimizeKeep" Content="Keep these settings" Click="OptimizeCrashKeep_Click"/>
                                 </WrapPanel>
                             </Grid>
                         </Border>

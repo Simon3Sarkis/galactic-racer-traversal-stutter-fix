@@ -248,7 +248,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     async void RunChecks()
     {
         var hw = _hw;
-        ListChecks.ItemsSource = await Task.Run(() => SystemCheckService.Run(hw));
+        var games = _games.ToList();
+        ListChecks.ItemsSource = await Task.Run(() => SystemCheckService.Run(hw, games));
     }
 
     void OpenCheck_Click(object sender, RoutedEventArgs e)
@@ -578,7 +579,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return new SettingGroupView(group, rows);
         }
         var left = new[] { Make(SettingCatalog.GMemory), Make(SettingCatalog.GPerf) }.Where(v => v.Rows.Count > 0).ToList();
-        var right = new[] { Make(SettingCatalog.GShaders), Make(SettingCatalog.GTrouble) }.Where(v => v.Rows.Count > 0).ToList();
+        var right = new[] { Make(SettingCatalog.GShaders), Make(SettingCatalog.GOverlay), Make(SettingCatalog.GTrouble) }.Where(v => v.Rows.Count > 0).ToList();
         SettingsLeft.ItemsSource = left;
         SettingsRight.ItemsSource = right;
     }
@@ -869,7 +870,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         TxtSessionWhen.Text = fs != null ? $"From the session that started {newest!.File.Start:dddd d MMMM, HH:mm} · {fs.Seconds / 60:F0} min measured"
             : s.HasLog ? $"From the session that ended {s.LogTime:dddd d MMMM, HH:mm} · about {Math.Max(1, s.SessionSeconds / 60):F0} min played" : "";
         if (!has) { GridHitches.ItemsSource = null; GridStats.ItemsSource = null; FrameGraphView.SetData(null, stutterMs); return; }
-        FillWhy(s);
+        FillWhy(s, newest);
 
         if (fs != null)
         {
@@ -921,9 +922,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         return IniService.Read(File.Exists(iniPath) ? iniPath : _ini.TemplateFor(g, (CmbSetup.SelectedItem as ProfileVariant)?.File));
     }
 
-    void FillWhy(LogSummary log)
+    void FillWhy(LogSummary log, SessionData? frames)
     {
-        var report = StutterAnalysisService.Analyze(_game!, log, CurrentIniValues(), _hw);
+        var report = StutterAnalysisService.Analyze(_game!, log, CurrentIniValues(), _hw, frames);
         WhyCard.Visibility = report.HasData ? Visibility.Visible : Visibility.Collapsed;
         if (!report.HasData) { ListWhy.ItemsSource = null; return; }
         TxtWhyHeadline.Text = report.Headline;
@@ -973,7 +974,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         var ini = CurrentIniValues();
         var log = LogParserService.Parse(g.BinDir);
-        var report = StutterAnalysisService.Analyze(g, log, ini, _hw);
+        SessionData? frames = null;
+        try { var newestSession = SessionService.List(g).FirstOrDefault(); if (newestSession != null) frames = LoadSession(newestSession); } catch { }
+        var report = StutterAnalysisService.Analyze(g, log, ini, _hw, frames);
         var plan = OptimizerService.Plan(g, _hw, ini, report, log);
 
         string iniPath = IniService.IniPath(g);
@@ -1051,8 +1054,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>
-    /// After Optimize: a GPU crash report written since then offers the old settings back; a session
-    /// of 5 minutes or more without one shows the new settings work, and the backup is dropped.
+    /// After Optimize: a GPU crash report written since then offers the old settings back. Otherwise the
+    /// first session of 2 minutes or more after it is compared with the last one before it (1% and 0.1%
+    /// lows, stutters per minute), with Undo and Keep. Without a session from before to compare with, a
+    /// session of 5 minutes or more without a crash shows the new settings work, and the backup is dropped.
     /// </summary>
     void CheckCrashAfterOptimize(GameEntry g)
     {
@@ -1062,21 +1067,62 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         try
         {
             DateTime since = File.GetLastWriteTime(backup);
+            var ini = IniService.Read(IniService.IniPath(g));
+            int stutterMs = ini.TryGetValue("Advanced:HitchMs", out var hv) && int.TryParse(hv, out int hm) && hm > 0 ? hm : 20;
+            var sessions = SessionService.List(g);
+            var after = sessions.Where(f => f.Start > since).OrderBy(f => f.Start)
+                .Select(f => { try { return (f, st: SessionService.Compute(LoadSession(f), stutterMs)); } catch { return (f, st: (FrameStats?)null); } })
+                .FirstOrDefault(x => x.st != null && x.st.Seconds >= 120);
+            DateTime crashUntil = after.f?.Start ?? DateTime.MaxValue;   // a crash after a good session isn't Optimize's
             var crash = new DirectoryInfo(g.BinDir).EnumerateFiles("glidepath_crash_*.log")
-                .Where(f => f.LastWriteTime > since).OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
+                .Where(f => f.LastWriteTime > since && f.LastWriteTime < crashUntil.AddMinutes(1)).OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
             if (crash != null)
             {
-                TxtOptimizeCrashTitle.Text = "The game crashed after Optimize";
-                TxtOptimizeCrashBody.Text = $"The graphics card stopped responding on {crash.LastWriteTime:dddd d MMMM, HH:mm}, after Optimize changed the settings. " +
-                                            "The new settings may be the cause. Put back the settings from before, or keep these if the crash had another cause.";
-                OptimizeCrashBanner.Visibility = Visibility.Visible;
+                SetOptimizeBanner(critical: true, "The game crashed after Optimize",
+                    $"The graphics card stopped responding on {crash.LastWriteTime:dddd d MMMM, HH:mm}, after Optimize changed the settings. " +
+                    "The new settings may be the cause. Put back the settings from before, or keep these if the crash had another cause.",
+                    "Put the old settings back");
                 return;
             }
-            string log = Path.Combine(g.BinDir, "glidepath.log");
-            if (File.Exists(log) && File.GetLastWriteTime(log) > since && LogParserService.Parse(g.BinDir).StatsWindows.Count >= 10)
-                DeleteOptimizeBackup(g);
+            if (after.st == null) return;
+            var beforeFile = sessions.Where(f => f.Start < since).OrderByDescending(f => f.Start).FirstOrDefault();
+            FrameStats? before = null;
+            if (beforeFile != null) try { before = SessionService.Compute(LoadSession(beforeFile), stutterMs); } catch { }
+            if (before == null || before.Seconds < 60)
+            {
+                string log = Path.Combine(g.BinDir, "glidepath.log");
+                if (File.Exists(log) && File.GetLastWriteTime(log) > since && LogParserService.Parse(g.BinDir).StatsWindows.Count >= 10)
+                    DeleteOptimizeBackup(g);
+                return;
+            }
+            var a = before; var b = after.st;
+            var rows = SessionService.Compare(a, b);
+            int score = rows[1].Better + rows[2].Better + rows[3].Better;   // 1% low, 0.1% low, stutters per minute
+            string title = score >= 1 ? "Smoother since Optimize" : score <= -1 ? "Less smooth since Optimize" : "About the same since Optimize";
+            string body = $"Your last session before Optimize ({beforeFile!.Start:ddd d MMM, HH:mm}) against the first one after ({after.f!.Start:ddd d MMM, HH:mm}): " +
+                          $"1% low {a.Low1Fps:F0} → {b.Low1Fps:F0} fps, 0.1% low {a.Low01Fps:F0} → {b.Low01Fps:F0} fps, " +
+                          $"stutters {a.StuttersPerMin:F1} → {b.StuttersPerMin:F1} per minute, average {a.AvgFps:F0} → {b.AvgFps:F0} fps. " +
+                          (score <= -1 ? "If you played similar parts of the game both times, undo Optimize. " : "") +
+                          "Different parts of a game can run differently, so the A/B compare on the Last session tab tells you more.";
+            SetOptimizeBanner(critical: score <= -1 && rows[3].Better < 0, title, body, "Undo Optimize", good: score >= 1);
         }
         catch { }
+    }
+
+    void SetOptimizeBanner(bool critical, string title, string body, string restoreText, bool good = false)
+    {
+        TxtOptimizeCrashTitle.Text = title;
+        TxtOptimizeCrashBody.Text = body;
+        BtnOptimizeRestore.Content = restoreText;
+        BtnOptimizeKeep.Content = "Keep these settings";
+        string bg = critical ? "SystemFillColorCriticalBackgroundBrush" : good ? "SystemFillColorSuccessBackgroundBrush" : "SystemFillColorAttentionBackgroundBrush";
+        string fg = critical ? "SystemFillColorCriticalBrush" : good ? "SystemFillColorSuccessBrush" : "SystemFillColorAttentionBrush";
+        OptimizeCrashBanner.SetResourceReference(Border.BackgroundProperty, bg);
+        OptimizeBannerIcon.SetResourceReference(TextBlock.ForegroundProperty, fg);
+        OptimizeBannerIcon.Text = critical ? "" : "";
+        BtnOptimizeRestore.Style = critical || !good ? (Style)FindResource("AccentButtonStyle") : null;
+        BtnOptimizeKeep.Style = good ? (Style)FindResource("AccentButtonStyle") : null;
+        OptimizeCrashBanner.Visibility = Visibility.Visible;
     }
 
     void OptimizeCrashRestore_Click(object sender, RoutedEventArgs e)
@@ -1090,6 +1136,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         OptimizeCrashBanner.Visibility = Visibility.Collapsed;
         OptimizeCard.Visibility = Visibility.Collapsed;
         LoadSettings();
+        RefreshSession();
         ShowToast("The settings from before Optimize are back.");
     }
 
@@ -1247,7 +1294,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         sb.AppendLine();
         sb.AppendLine("PC check:");
-        foreach (var c in SystemCheckService.Run(_hw)) sb.AppendLine($"  [{c.State}] {c.Title}: {c.Status}");
+        foreach (var c in SystemCheckService.Run(_hw, _game != null ? new[] { _game } : null)) sb.AppendLine($"  [{c.State}] {c.Title}: {c.Status}");
         return sb.ToString();
     }
 

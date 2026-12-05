@@ -1,5 +1,5 @@
 {
-  "version": "0.6.0",
+  "version": "0.6.1",
   "games": [
     {
       "id": "star-wars-galactic-racer",
@@ -210,6 +210,27 @@
       "recipesFile": "recipes\\khazan.recipes.bin",
       "githubRepo": "Simon3Sarkis/glidepath",
       "notes": "Comes with a shader recipe file, so shaders can be built before the game asks for them."
+    },
+    {
+      "id": "control-resonant",
+      "name": "CONTROL Resonant",
+      "engine": "Northlight",
+      "exeName": "CONTROLResonant.exe",
+      "relativeBinDir": "",
+      "folderHints": [
+        "CONTROL Resonant"
+      ],
+      "proxyDll": "winmm.dll",
+      "defaultProfile": "ControlResonant.ini",
+      "variants": [
+        {
+          "label": "Standard (recommended)",
+          "file": "ControlResonant.ini"
+        }
+      ],
+      "recipesFile": null,
+      "githubRepo": "Simon3Sarkis/glidepath",
+      "notes": "Upload and readback buffers made while playing come from Glidepath's pools; screen buffers and not-resident memory are pooled too."
     }
   ]
 }

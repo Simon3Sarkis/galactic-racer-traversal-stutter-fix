@@ -33,6 +33,7 @@ public static class SettingCatalog
     public const string GShaders = "shaders";
     public const string GPerf = "perf";
     public const string GTrouble = "trouble";
+    public const string GOverlay = "overlay";
 
     public static readonly SettingGroup[] Groups =
     {
@@ -42,6 +43,8 @@ public static class SettingCatalog
             "Stops the hitches you get the first time something new appears on screen."),
         new(GPerf, "Performance and compatibility", "",
             "Frame rate limit, CPU core choice, NVIDIA Reflex and other mods."),
+        new(GOverlay, "In-game stats", "",
+            "A panel in the game with GPU, video memory, CPU, RAM, frame rate, lows and the last stutter."),
         new(GTrouble, "Logging and troubleshooting", "",
             "What gets written to glidepath.log, and the keys you use in game."),
     };
@@ -220,6 +223,32 @@ public static class SettingCatalog
             "anything.\n\nTurn it OFF if you use another mod installed as d3d12.dll (OptiScaler, RE4RS, SCSKiller and " +
             "similar): with it on, the game may not start.",
             SettingKind.Toggle, "1"),
+        // ---------------- In-game stats (overlay.cpp) ----------------
+        new(GOverlay, "Overlay", "Overlay", "In-game stats panel",
+            "Draws a small panel in the game: GPU load, temperature and power (NVIDIA cards; other cards show the game's " +
+            "GPU load from Windows), video memory, CPU, RAM, frame rate, 1% and 0.1% lows, a frame-time graph, " +
+            "Glidepath's memory pool, shaders built while playing, and the last stutter with its cause.\n\n" +
+            "It's drawn by Glidepath itself, so it works where RivaTuner's overlay doesn't, and next to it when both are on. " +
+            "Read when the game starts.",
+            SettingKind.Choice, "0",
+            Options: new[] { new SettingOption("0", "Off"), new SettingOption("1", "Shown from the start"), new SettingOption("2", "Hidden until the key") }),
+        new(GOverlay, "Overlay", "Key", "Show / hide key",
+            "Press this key in game to show or hide the stats panel.",
+            SettingKind.Choice, "F10", Options: Keys),
+        new(GOverlay, "Overlay", "Position", "Corner",
+            "Which corner of the screen the panel sits in.",
+            SettingKind.Choice, "bottom-left",
+            Options: new[] { new SettingOption("bottom-left", "Bottom left"), new SettingOption("top-left", "Top left"),
+                             new SettingOption("top-right", "Top right"), new SettingOption("bottom-right", "Bottom right") }),
+        new(GOverlay, "Overlay", "Size", "Size",
+            "100% suits a 1080p picture; the panel grows with the resolution by itself, so 100% also looks the same at 1440p and 4K.",
+            SettingKind.Number, "100", Min: 50, Max: 300, Unit: "%"),
+        new(GOverlay, "Overlay", "Font", "Font",
+            "The panel's font. Read when the game starts.",
+            SettingKind.Choice, "Arial",
+            Options: new[] { new SettingOption("Arial", "Arial"), new SettingOption("Segoe UI", "Segoe UI"), new SettingOption("Bahnschrift", "Bahnschrift"),
+                             new SettingOption("Calibri", "Calibri"), new SettingOption("Verdana", "Verdana"), new SettingOption("Tahoma", "Tahoma"),
+                             new SettingOption("Consolas", "Consolas") }),
         // ---------------- Logging and troubleshooting ----------------
         new(GTrouble, "Advanced", "Logging", "Log detail",
             "How much goes into glidepath.log, next to the game.\n\nNormal lists each stutter and its cause, plus a " +

@@ -203,7 +203,7 @@ public static class SessionService
             return sr.ReadToEnd();
         }
         AddText("summary.txt", summaryText);
-        foreach (string f in new[] { "glidepath.log", "glidepath.last-launch.log", "glidepath.ini", "glidepath_marks.txt" })
+        foreach (string f in new[] { "glidepath.log", "glidepath.last-launch.log", "glidepath.ini", "glidepath_marks.txt", "glidepath_hitches.txt" })
         {
             string p = Path.Combine(g.BinDir, f);
             if (File.Exists(p)) AddText(f, ReadShared(p));

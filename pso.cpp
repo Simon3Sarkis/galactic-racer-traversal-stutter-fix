@@ -2611,3 +2611,12 @@ HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC*
     }
     return hr;
 }
+
+// GLIDEPATH 0.6.1: for the in-game overlay - pipelines the driver built while playing, and how many are kept ready
+void PsoCounts(long* compiledInGame, long* held)
+{
+    *compiledInGame = s_compiled;
+    AcquireSRWLockShared(&s_lock);
+    *held = (long)s_held.size();
+    ReleaseSRWLockShared(&s_lock);
+}

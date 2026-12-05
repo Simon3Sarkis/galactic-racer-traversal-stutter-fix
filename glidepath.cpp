@@ -123,7 +123,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.6.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.6.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -473,6 +473,25 @@ static const char* DEFAULT_INI =
 "; DEVELOPMENT (read at launch). Create the game's graphics queues at high\n"
 "; priority. 0 = off (default), 1 = on\n"
 "RaiseDirectQueue = 0\n"
+"\n"
+"[Overlay]\n"
+"\n"
+"; (read at launch) An in-game panel with GPU, video memory, CPU, memory, frame\n"
+"; rate, lows, a frame-time graph and the last hitch with its cause.\n"
+"; 0 = off (default), 1 = shown from the start, 2 = hidden until the key\n"
+"Overlay = 0\n"
+"\n"
+"; The key that shows and hides the panel\n"
+"Key = F10\n"
+"\n"
+"; Corner: bottom-left (default), top-left, top-right, bottom-right\n"
+"Position = bottom-left\n"
+"\n"
+"; Size in percent (50 - 300); 100 suits 1080p and scales with the resolution\n"
+"Size = 100\n"
+"\n"
+"; The panel's font: any font installed in Windows (Arial, Segoe UI, Bahnschrift, Calibri, Verdana...)\n"
+"Font = Arial\n"
 "\n"
 "[Diagnostics]\n"
 "\n"
@@ -1125,6 +1144,13 @@ void SamplerInit(const char* ini, const char* dir);
 void SamplerOnHitch(LONGLONG frameEnd, LONGLONG frameTicks, double atMs);
 void SamplerNoteFrameThread();
 // GLIDEPATH 0.6: timer resolution, AutoCap's refresh rate, the session recorder (pacing.cpp)
+void OverlaySetLog(void (*fn)(const char*, ...));   // overlay.cpp: the in-game stats panel ([Overlay])
+void OverlayInit(const char* ini);
+bool OverlayWanted();
+void OverlayOnFrame(double ms, int hitchCause);      // -1 = not a hitch
+void OverlayOnPresent(IDXGISwapChain* sc);
+void OverlayNoteQueue(ID3D12CommandQueue* q);
+void OverlayDeviceLost();
 void PacingSetLog(void (*fn)(const char*, ...));
 void PacingInit(const char* ini, const char* dir, int timerResolution, int frameTimes);
 void PacingOnFrame(double ms, bool fixOn, bool limited);
@@ -3110,6 +3136,14 @@ static void OnFrame()
     g_stats.createMs += Ms(ct); g_stats.waitMs += Ms(wt);
     g_stats.psos += psos; g_stats.psoMs += psoMs; if (psoLongest > g_stats.psoLongest) g_stats.psoLongest = psoLongest;
     if (hitch) g_stats.hitches++;
+    if (OverlayWanted())
+    {   // the overlay's "last hitch": the same causes as the Manager's "Why it stuttered"
+        int cause = -1;
+        if (hitch)
+            cause = psoMs >= 5.0 && psoMs >= 0.3 * ms ? 1 : ms >= 250.0 ? 4
+                  : Ms(ct) >= 5.0 && Ms(ct) >= 0.25 * ms ? 2 : Ms(ot) >= 5.0 && Ms(ot) >= 0.3 * ms ? 3 : 0;
+        OverlayOnFrame(ms, cause);
+    }
     SamplerNoteFrameThread();
     if (hitch) SamplerOnHitch(now, ft, Ms(now - g_qpc0));   // GLIDEPATH: what the game's threads were doing
 
@@ -3285,7 +3319,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
 {
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
-    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); OverlayOnPresent(sc); }
     HRESULT hr = o_Present(sc, sync, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
     if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
@@ -3296,8 +3330,34 @@ static HRESULT STDMETHODCALLTYPE h_Present1(IDXGISwapChain1* sc, UINT sync, UINT
 {
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
-    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); OverlayOnPresent(sc); }
     HRESULT hr = o_Present1(sc, sync, flags, pp);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
+    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
+    --t_inPresent;
+    return hr;
+}
+
+// GLIDEPATH 0.6.1: when another overlay takes Present's code over and cuts Glidepath out
+// (RivaTuner: it puts the original bytes back, then its own jump, 2026-12-04), the in-game
+// overlay still needs Present. These sit in the swap chain's vtable slot instead and call
+// Present's code, which now runs the other overlay's hook and then DXGI's own code - never
+// a pointer read back from the vtable, so two vtable hooks can't end up calling each other.
+static void* g_presentCode[2];
+static void** g_presentVt;
+static HRESULT STDMETHODCALLTYPE h_PresentVt(IDXGISwapChain* sc, UINT sync, UINT flags)
+{
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { NoteDisplay(sc); OverlayOnPresent(sc); }
+    HRESULT hr = ((PFN_PRESENT)g_presentCode[0])(sc, sync, flags);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
+    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
+    --t_inPresent;
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE h_Present1Vt(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp)
+{
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { NoteDisplay(sc); OverlayOnPresent(sc); }
+    HRESULT hr = ((PFN_PRESENT1)g_presentCode[1])(sc, sync, flags, pp);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
     if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
     --t_inPresent;
@@ -3449,7 +3509,6 @@ static LONG NTAPI h_LdrLoadDll(PWSTR path, PULONG flags, UnicodeString* name, PV
 // GLIDEPATH 0.4: Present's code and its first bytes once hooked - something in a game
 // can write the original bytes back (Khazan: frames stopped reaching the hook after
 // the first one, 2026-11-30); the watchdog notices and hooks it again
-static void* g_presentCode[2];
 static BYTE  g_presentBytes[2][16];
 static volatile LONG g_presentRehooks;
 static void PresentHookCheck()
@@ -3468,6 +3527,20 @@ static void PresentHookCheck()
             Log("FRAMES: %s's hook was overwritten by something else in the game (first bytes now %s) - "
                 "frames are timed at the kernel present call from here", i ? "Present1" : "Present", was);
             InterlockedExchange(&g_kmtFrames, 1);
+        }
+        // the in-game overlay draws from the vtable slot from here (frames stay timed at the kernel call)
+        if (OverlayWanted() && g_presentVt)
+        {
+            int idx = i ? VT_Present1 : VT_Present;
+            void* det = i ? (void*)h_Present1Vt : (void*)h_PresentVt;
+            void** slot = &g_presentVt[idx];
+            DWORD old;
+            if (*slot == g_presentCode[i] && VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old))
+            {
+                InterlockedExchangePointer(slot, det);
+                VirtualProtect(slot, sizeof(void*), old, &old);
+                Log("OVERLAY: %s is drawn from the swap chain's vtable now (the other hook runs after it)", i ? "Present1" : "Present");
+            }
         }
         memcpy(g_presentBytes[i], p, sizeof(g_presentBytes[i]));
     }
@@ -3540,6 +3613,7 @@ static DWORD WINAPI PresentHookThread(LPVOID param)
             {
                 int k = f.det == (void*)h_Present ? 0 : 1;
                 g_presentCode[k] = target;
+                g_presentVt = vt;
                 memcpy(g_presentBytes[k], target, sizeof(g_presentBytes[k]));
             }
             char mod[MAX_PATH]; UINT_PTR base;
@@ -4177,6 +4251,7 @@ static void STDMETHODCALLTYPE h_ExecuteCommandLists(ID3D12CommandQueue* q, UINT 
     int i = QueueIndex(q);
     InterlockedIncrement(&g_submitsAll);
     if (i >= 0) { InterlockedIncrement(&g_queues[i].submits); InterlockedAdd(&g_queues[i].lists, (LONG)n); }
+    if (OverlayWanted() && (i < 0 || g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT)) OverlayNoteQueue(q);
     if ((g_rtQueued > 0 || g_rtInFlight) && q != g_rtQ)   // GLIDEPATH 0.4: pooled render targets are initialized first
         RtInitFlush(q, i >= 0 && g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT);
     o_ExecuteCommandLists(q, n, lists);
@@ -5023,6 +5098,7 @@ static HRESULT STDMETHODCALLTYPE h_GetDeviceRemovedReason(ID3D12Device* d)
 // A failed Present: write the report right here, before the game can exit on it.
 static void CrashSeen(HRESULT presentHr)
 {
+    if (OverlayWanted()) OverlayDeviceLost();   // its objects must not keep the lost device alive
     if (!g_cfg.crashInfo || !g_crash.dev || g_crash.written) return;
     HRESULT r = DeviceReason();
     WriteCrashFile(r != S_OK ? r : presentHr, "a failed Present");
@@ -5482,6 +5558,32 @@ static bool GameHasFocus()
     DWORD pid = 0;
     if (w) GetWindowThreadProcessId(w, &pid);
     return pid == GetCurrentProcessId();
+}
+
+// ---- for overlay.cpp: keys, focus, the mod's numbers, and Create calls that skip the mod's own hooks
+WORD GpKeyVk(const char* k) { return KeyVk(k); }
+bool GpGameHasFocus() { return GameHasFocus(); }
+struct OverlayGp { double poolMB; int fixOn; int capFps; const char* version; };
+void GpOverlayStats(OverlayGp* o)
+{
+    UINT64 gpu = 0;
+    AcquireSRWLockShared(&g_sub.lock);
+    for (int i = 0; i < POOL_COUNT; ++i)
+        if (g_sub.pools[i].type == D3D12_HEAP_TYPE_DEFAULT) gpu += (UINT64)g_sub.pools[i].count * g_sub.pools[i].blockBytes;
+    ReleaseSRWLockShared(&g_sub.lock);
+    o->poolMB = gpu / 1048576.0;
+    o->fixOn = g_sub.on ? 1 : 0;
+    o->capFps = g_cfg.maxFps > 0 ? g_cfg.maxFps : g_cfg.autoCap ? PacingAutoFps() : 0;
+    o->version = MOD_VERSION;
+}
+HRESULT GpOwnCommitted(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC* rd,
+                       D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
+{
+    return o_CCR ? o_CCR(d, hp, hf, rd, st, cv, riid, pp) : d->CreateCommittedResource(hp, hf, rd, st, cv, riid, pp);
+}
+HRESULT GpOwnGraphicsPso(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp)
+{
+    return o_CGPS ? o_CGPS(d, desc, riid, pp) : d->CreateGraphicsPipelineState(desc, riid, pp);
 }
 
 // A line's stamp ("%10.3f| " at Logging 3), or -1 for an unstamped line.
@@ -6182,6 +6284,8 @@ static DWORD WINAPI InitThread(LPVOID)
         PsoInit(g_files.iniPath, dir);
         SamplerSetLog(Log);
         SamplerInit(g_files.iniPath, dir);
+        OverlaySetLog(Log);         // GLIDEPATH 0.6.1: the in-game stats panel
+        OverlayInit(g_files.iniPath);
         PacingSetLog(Log);          // GLIDEPATH 0.6: timer resolution, session recorder
         PacingInit(g_files.iniPath, dir, g_cfg.timerRes, g_cfg.frameTimes);
         UeConSetLog(Log);           // GLIDEPATH (experimental): console variables set after startup

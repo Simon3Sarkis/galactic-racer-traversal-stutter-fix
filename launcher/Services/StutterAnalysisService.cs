@@ -35,7 +35,9 @@ public class StutterGroup
     public string VerdictText { get; set; } = "";
     public List<SettingChange> Changes { get; set; } = new();
 
-    public string CountText => $"{Count} {(Count == 1 ? "hitch" : "hitches")} · worst {WorstMs:F0} ms";
+    /// <summary>Replaces the hitch count line (frame pacing isn't counted in hitches).</summary>
+    public string? CountNote { get; set; }
+    public string CountText => CountNote ?? $"{Count} {(Count == 1 ? "hitch" : "hitches")} · worst {WorstMs:F0} ms";
     public string WhenText
     {
         get
@@ -88,10 +90,18 @@ public static class StutterAnalysisService
     }
     static bool On(Dictionary<string, string> ini, string section, string key) => Get(ini, section, key) is not ("0" or "");
 
-    public static StutterReport Analyze(GameEntry g, LogSummary log, Dictionary<string, string> ini, HardwareInfo hw)
+    public static StutterReport Analyze(GameEntry g, LogSummary log, Dictionary<string, string> ini, HardwareInfo hw, SessionData? frames = null)
     {
         var r = new StutterReport();
-        if (!log.HasLog || log.StatsWindows.Count == 0) return r;
+        var pacing = frames != null ? Pacing(frames, ini) : null;
+        if (!log.HasLog || log.StatsWindows.Count == 0)
+        {
+            if (pacing == null) return r;
+            r.HasData = true;
+            r.Headline = "Frames arrive unevenly.";
+            r.Groups.Add(pacing);
+            return r;
+        }
         r.HasData = true;
         bool isUe = g.Engine.StartsWith("UE") || log.SawUeThreads || EngineTweaksService.FindUeRootAndProject(g.BinDir) != null;
 
@@ -273,6 +283,14 @@ public static class StutterAnalysisService
             r.Summary = $"{gameplay} hitch{(gameplay == 1 ? "" : "es")} while playing" + (minutes >= 1 ? $" in about {minutes:F0} min" : "") +
                         (loading.Count + afterLoad.Count > 0 ? $", plus {loading.Count + afterLoad.Count} around loading." : ".");
         }
+        var rec = HitchRecorderService.Read(g.BinDir, g.ExeName, Math.Max(1, int.TryParse(Get(ini, "Advanced", "HitchMs"), out int hms) ? hms : 20));
+        if (rec != null) r.Groups.Insert(Math.Min(r.Groups.Count, r.Groups.Count(x => x != loading && x != afterLoad)), Recorder(rec, log));
+        if (pacing != null)
+        {
+            r.Groups.Insert(Math.Min(r.Groups.Count, r.Groups.Count(x => x != loading && x != afterLoad)), pacing);
+            if (gameplay == 0) r.Headline = "No big stutters, but frames arrive unevenly.";
+            else r.Summary += " Frames also arrive unevenly between the hitches (see Uneven frame pacing).";
+        }
         // a quiet second half means the trouble was early
         int half = log.StatsWindows.Count / 2;
         if (log.StatsWindows.Count >= 4)
@@ -282,5 +300,103 @@ public static class StutterAnalysisService
                 r.Summary += $" Most came early ({early} in the first half, {late} in the second), so it settled down as you played.";
         }
         return r;
+    }
+
+    /// <summary>The hitch recorder's samples, in words: what the frame thread did, and what kept the other threads busy.</summary>
+    static StutterGroup Recorder(HitchFindings f, LogSummary log)
+    {
+        static string List(IEnumerable<(string What, double Share)> xs) =>
+            string.Join(", ", xs.Where(x => x.Share >= 0.05).Take(4).Select(x => $"{x.What} {x.Share:P0}"));
+        string when = log.LogTime != default && Math.Abs((f.When - log.LogTime).TotalMinutes) > 30 ? $"an earlier session ({f.When:ddd d MMM, HH:mm})" : "the last session";
+        var grp = new StutterGroup
+        {
+            Title = "What the game was doing in the hitches",
+            Glyph = "",
+            Verdict = FixVerdict.Info,
+            Count = f.Hitches,
+            CountNote = $"{f.Hitches} hitches sampled by the hitch recorder in {when}",
+        };
+        var parts = new List<string>();
+        if (f.FrameThread.Count > 0) parts.Add("The thread that hands frames to the screen spent its time on: " + List(f.FrameThread) + ".");
+        if (f.Busy.Count > 0) parts.Add("The game's other threads were busiest with: " + List(f.Busy) + ".");
+        grp.Explanation = string.Join(" ", parts);
+
+        double Share(List<(string What, double Share)> l, string w) => l.FirstOrDefault(x => x.What == w).Share;
+        double gpu = Share(f.FrameThread, HitchRecorderService.WaitGpu), threads = Share(f.FrameThread, HitchRecorderService.WaitThreads);
+        double driver = Share(f.Busy, HitchRecorderService.Driver) + Share(f.FrameThread, HitchRecorderService.Driver);
+        double overlays = Share(f.Busy, HitchRecorderService.Overlays) + Share(f.FrameThread, HitchRecorderService.Overlays);
+        string top = f.Busy.FirstOrDefault().What ?? "";
+        var says = new List<string>();
+        if (overlays >= 0.08) says.Add("Overlays took a noticeable share of the time; try a session with RivaTuner, the Steam overlay and NVIDIA's overlay off.");
+        if (driver >= 0.3) says.Add("The graphics driver was busy, usually building shaders; remembered shaders cut this down in later sessions.");
+        if (gpu >= 0.4) says.Add("The frame mostly waited on the graphics card: those moments are heavy for the GPU, and lower graphics settings help there.");
+        else if (threads >= 0.4 && top.Length > 0 && top != HitchRecorderService.Driver)
+            says.Add($"The frame mostly waited for the game's other threads, which were busy with {top}. That's the game's own work, which settings from outside can't shorten.");
+        grp.VerdictText = says.Count > 0 ? string.Join(" ", says) : "Good to know for bug reports: Export report includes the full file.";
+        return grp;
+    }
+
+    /// <summary>
+    /// Microstutter: frames that take very different times one after the other (16, 9, 22, 11 ms...) feel
+    /// rough even with a good average and no hitches. Measured from the recorded frame times, leaving out
+    /// loading pauses and hitches (the other groups cover those). The fix is a frame cap at the rate the game
+    /// holds 95% of the time, so every frame waits to the same length.
+    /// </summary>
+    public static StutterGroup? Pacing(SessionData d, Dictionary<string, string> ini)
+    {
+        var ms = new List<float>(d.Ms.Length);
+        for (int i = 1; i < d.Ms.Length; i++)
+            if (d.Ms[i] > 0 && d.Ms[i] < LoadingMs) ms.Add(d.Ms[i]);
+        if (ms.Count < 3000) return null;   // under a minute or so: too little to judge
+        var sorted = ms.OrderBy(x => x).ToList();
+        double med = sorted[sorted.Count / 2], p95 = sorted[(int)(sorted.Count * 0.95)];
+        double avgFps = ms.Count * 1000.0 / ms.Sum(x => (double)x);
+        int pairs = 0, uneven = 0; double sumDelta = 0;
+        double limit = Math.Max(2.0, med * 0.3);
+        for (int i = 1; i < ms.Count; i++)
+        {
+            double a = ms[i - 1], b = ms[i];
+            if (a >= med * 2.5 || b >= med * 2.5) continue;   // a hitch, not pacing
+            pairs++;
+            double dl = Math.Abs(b - a);
+            sumDelta += dl;
+            if (dl >= limit) uneven++;
+        }
+        if (pairs < 1000) return null;
+        double share = uneven / (double)pairs;
+        if (share < 0.10) return null;   // even enough (Phantom Blade Zero at 80 fps: 3-8%, at 60 fps with dips: 17%)
+
+        int cur = int.TryParse(Get(ini, "FrameRate", "MaxFps"), out int c) ? c : 0;
+        int target = (int)(1000.0 / p95) / 5 * 5;
+        if (target < 30) target = 30;
+        var grp = new StutterGroup
+        {
+            Title = "Uneven frame pacing",
+            Glyph = "",
+            Count = uneven,
+            CountNote = $"{share:P0} of frames · {sumDelta / pairs:F1} ms average change from one frame to the next",
+            Explanation = $"Between the hitches, frames took quite different times one after another (more than {limit:F0} ms apart in {share:P0} of frames). " +
+                          "That feels like a slight judder even when the average frame rate is good.",
+        };
+        if (cur > 0 && cur <= target + 2)
+        {
+            grp.Verdict = FixVerdict.CannotFix;
+            grp.VerdictText = $"The frame rate limit ({cur} fps) is already at or below what the game holds, so this comes from the game itself. Lower graphics settings give it more headroom.";
+        }
+        else if (target < avgFps * 0.75)
+        {
+            // not applied by Optimize: it would cost a quarter or more of the frame rate
+            grp.Verdict = FixVerdict.MayHelp;
+            grp.VerdictText = $"A frame rate limit of {target} fps would even it out, but costs {1 - target / avgFps:P0} of the {avgFps:F0} fps average, so it's your call " +
+                              "(Settings › Frame rate limit). Lower graphics settings give the game more headroom instead.";
+        }
+        else
+        {
+            grp.Verdict = FixVerdict.CanFix;
+            grp.VerdictText = $"The game held {target} fps or more 95% of the time. With the frame rate limit there, every frame waits to the same length. " +
+                              "With frame generation (DLSS FG, FSR FG), set the limit in the driver instead.";
+            grp.Changes.Add(new("FrameRate", "MaxFps", target.ToString(), $"the game held {target} fps 95% of the time; frames come at an even pace"));
+        }
+        return grp;
     }
 }

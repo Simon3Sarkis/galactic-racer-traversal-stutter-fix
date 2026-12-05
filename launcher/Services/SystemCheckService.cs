@@ -18,10 +18,11 @@ public record SystemCheck(string Title, string Status, string Advice, CheckState
 /// plain advice. It only reads: nothing here changes a setting. "Open" buttons go to the
 /// Windows page where the user can change it.
 /// </summary>
-public static class SystemCheckService
+public static partial class SystemCheckService
 {
-    public static List<SystemCheck> Run(HardwareInfo hw)
+    public static List<SystemCheck> Run(HardwareInfo hw, IReadOnlyList<GameEntry>? games = null)
     {
+        games ??= Array.Empty<GameEntry>();
         var list = new List<SystemCheck>();
         void Try(Func<SystemCheck?> f) { try { if (f() is { } c) list.Add(c); } catch { } }
         Try(GpuScheduling);
@@ -31,6 +32,9 @@ public static class SystemCheckService
         Try(PageFile);
         Try(() => Memory(hw));
         Try(() => DualDieCpu(hw));
+        Try(() => GameDrives(games));
+        Try(() => HybridGraphics(games));
+        Try(() => VideoMemoryInUse(hw));
         return list;
     }
 
