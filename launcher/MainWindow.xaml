@@ -238,12 +238,12 @@
                             <RadioButton x:Name="FilterInstalled" Style="{StaticResource FilterChip}" GroupName="filter" Tag="installed" Checked="Filter_Checked"
                                          ToolTip="Games that have Glidepath installed."/>
                             <RadioButton x:Name="FilterAll" Style="{StaticResource FilterChip}" GroupName="filter" Tag="all" Checked="Filter_Checked"
-                                         ToolTip="Every game found on this PC, including DirectX 11 and Vulkan games Glidepath can't help."/>
+                                         ToolTip="Every game found on this PC: DirectX 11 games too (frame rate cap, stats and benchmarks; the stutter fixes are DirectX 12 only), and Vulkan games Glidepath can't help."/>
                             <RadioButton x:Name="FilterHidden" Style="{StaticResource FilterChip}" GroupName="filter" Tag="hidden" Checked="Filter_Checked"
                                          ToolTip="Games you hid. Right-click one to show it again."/>
                         </WrapPanel>
                         <Button Grid.Column="1" Style="{StaticResource InfoButton}" Click="Info_Click" VerticalAlignment="Center"
-                                Tag="How games are found|Glidepath reads the game lists of Steam, Epic, GOG, Ubisoft Connect, the EA app, Battle.net, Rockstar and Xbox, and looks inside common game folders (X:\Games, Epic Games, GOG Games) and the folders you add in App settings.&#x0a;&#x0a;For each game it reads the game's program to tell its engine (Unreal Engine 4 or 5, Unity, RE Engine…) and whether it uses DirectX 12. Glidepath only works in DirectX 12 games, so the first tab shows those.&#x0a;&#x0a;Games with a ready-made Glidepath setup get it; every other game gets a general setup for its engine.&#x0a;&#x0a;Missing a game? Use + in the top bar and pick its .exe. Right-click a game to hide it."
+                                Tag="How games are found|Glidepath reads the game lists of Steam, Epic, GOG, Ubisoft Connect, the EA app, Battle.net, Rockstar and Xbox, and looks inside common game folders (X:\Games, Epic Games, GOG Games) and the folders you add in App settings.&#x0a;&#x0a;For each game it reads the game's program to tell its engine (Unreal Engine 4 or 5, Unity, RE Engine…) and whether it uses DirectX 12. Glidepath's stutter fixes work in DirectX 12 games, so the first tab shows those. In DirectX 11 games (under All games) it gives the frame rate cap, stats and benchmarks.&#x0a;&#x0a;Games with a ready-made Glidepath setup get it; every other game gets a general setup for its engine.&#x0a;&#x0a;Missing a game? Use + in the top bar and pick its .exe. Right-click a game to hide it."
                                 ToolTip="How games are found"/>
                     </Grid>
 
@@ -470,6 +470,28 @@
                                 <WrapPanel Grid.Column="2" VerticalAlignment="Center">
                                     <Button x:Name="BtnOptimizeRestore" Content="Put the old settings back" Style="{DynamicResource AccentButtonStyle}" Click="OptimizeCrashRestore_Click" Margin="0,0,8,0"/>
                                     <Button x:Name="BtnOptimizeKeep" Content="Keep these settings" Click="OptimizeCrashKeep_Click"/>
+                                </WrapPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- GLIDEPATH 0.6.2: safe mode after repeated crashes (glidepath_safemode.txt) -->
+                        <Border x:Name="SafeBanner" Visibility="Collapsed" CornerRadius="8" Padding="14,10" Margin="0,0,0,10" BorderThickness="1"
+                                Background="{DynamicResource SystemFillColorCautionBackgroundBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="&#xE83D;" Style="{StaticResource IconText}" Margin="0,2,12,0" VerticalAlignment="Top"
+                                           Foreground="{DynamicResource SystemFillColorCautionBrush}"/>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                    <TextBlock x:Name="TxtSafeTitle" Style="{StaticResource SectionText}" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="TxtSafeBody" Style="{StaticResource CaptionText}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <WrapPanel Grid.Column="2" VerticalAlignment="Center">
+                                    <Button x:Name="BtnSafeKeep" Content="Keep these off" Style="{DynamicResource AccentButtonStyle}" Click="SafeKeep_Click" Margin="0,0,8,0"/>
+                                    <Button x:Name="BtnSafeNormal" Content="Try normal again" Click="SafeNormal_Click"/>
                                 </WrapPanel>
                             </Grid>
                         </Border>
@@ -864,6 +886,142 @@
                                 </StackPanel>
                             </TabItem>
 
+                            <!-- ======== BENCHMARKS (0.6.2) ======== -->
+                            <TabItem x:Name="TabBench" Header="Benchmarks">
+                                <StackPanel Margin="0,16,0,0">
+                                    <Grid Margin="0,0,0,12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="TxtBenchHow" Style="{StaticResource CaptionText}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0"/>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                            <Button Click="RefreshBench_Click" Margin="0,0,8,0">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="&#xE72C;" Style="{StaticResource IconText}" FontSize="13" Margin="0,0,8,0"/>
+                                                    <TextBlock Text="Refresh"/>
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Content="Open folder" Click="OpenBenchFolder_Click"/>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <Border x:Name="NoBench" Style="{StaticResource Card}" Padding="24" Margin="0,0,0,16">
+                                        <StackPanel>
+                                            <TextBlock Text="No benchmark runs yet" Style="{StaticResource SubtitleText}"/>
+                                            <TextBlock x:Name="TxtNoBench" Style="{StaticResource BodyText}" Margin="0,8,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border x:Name="BenchCard" Style="{StaticResource Card}" Margin="0,0,0,16">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="Compare runs" Style="{StaticResource SectionText}"/>
+                                                <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                        Tag="Compare runs|A benchmark run is a timed stretch of play. Run the same part of the game each time (the same route, the same fight), change one setting in between, and compare up to three runs here.&#x0a;&#x0a;The average is how fast the game ran; the 1% and 0.1% lows are how fast its slowest frames came, which is what you feel as stutter. Runs 2 and 3 show the change against run 1: green is better, red worse, gray within run-to-run noise (2% for the average, 3% for the 1% low, 5% for the 0.1% low).|Loading pauses of 1 second or more are left out. The last 30 runs are kept."
+                                                        ToolTip="Up to three benchmark runs side by side."/>
+                                            </StackPanel>
+                                            <TextBlock Style="{StaticResource CaptionText}" Margin="0,2,0,10" TextWrapping="Wrap"
+                                                       Text="Tick up to three runs. The earliest ticked is run 1, the one the others are measured against."/>
+                                            <ItemsControl x:Name="ListBenchRuns" Focusable="False" Margin="0,0,0,8">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="0,1">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="230"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}" Click="BenchRun_Click" Content="{Binding Label}"
+                                                                      AutomationProperties.Name="{Binding Label}" MinHeight="28" Padding="6,0,0,0"/>
+                                                            <TextBlock Grid.Column="1" Text="{Binding Summary}" Style="{StaticResource CaptionText}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                            <Button Grid.Column="2" Click="DeleteBenchRun_Click" Tag="{Binding}" Padding="6,2" Margin="8,0,0,0"
+                                                                    ToolTip="Delete this run" AutomationProperties.Name="Delete run">
+                                                                <TextBlock Text="&#xE74D;" Style="{StaticResource IconText}" FontSize="12"/>
+                                                            </Button>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                            <TextBlock x:Name="TxtBenchVerdict" Style="{StaticResource BodyText}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,8,0,12"/>
+                                            <ctl:BenchChart x:Name="BenchChartView" Margin="0,0,0,8"/>
+                                            <TextBlock Text="Numbers" Style="{StaticResource BodyText}" FontWeight="SemiBold" Margin="0,12,0,4"/>
+                                            <ItemsControl x:Name="ListBenchTable" Focusable="False">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="0,3">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="170"/>
+                                                                <ColumnDefinition Width="110"/>
+                                                                <ColumnDefinition Width="110"/>
+                                                                <ColumnDefinition Width="110"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <TextBlock Text="{Binding Metric}" Style="{StaticResource BodyText}"/>
+                                                            <TextBlock Grid.Column="1" Text="{Binding A}" Style="{StaticResource BodyText}"/>
+                                                            <TextBlock Grid.Column="2" Text="{Binding B}" Style="{StaticResource BodyText}"/>
+                                                            <TextBlock Grid.Column="3" Text="{Binding C}" Style="{StaticResource BodyText}"/>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                            <TextBlock x:Name="TxtBenchDiffTitle" Text="What changed between the runs" Style="{StaticResource BodyText}" FontWeight="SemiBold" Margin="0,12,0,4"/>
+                                            <ItemsControl x:Name="ListBenchDiff" Focusable="False">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding}" Style="{StaticResource CaptionText}" TextWrapping="Wrap" Margin="0,1"/>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border x:Name="TuneCard" Style="{StaticResource Card}" Margin="0,0,0,16">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="Auto-tune" Style="{StaticResource SectionText}"/>
+                                                <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                        Tag="Auto-tune|Finds which settings help this game on your PC by measuring them. First one benchmark run with your settings as they are; then the Manager changes one setting, you play the same part again and do another run, and so on.&#x0a;&#x0a;A change is kept when the 1% low rises at least 3% and neither the 0.1% low (more than 5%) nor the average (more than 10%) drops. Otherwise it's put back before the next one. Kept changes stack: each is measured against the best so far.&#x0a;&#x0a;Settings are read when the game starts, so close the game after each run and start it again.|Runs are only fair when you play the same stretch the same way. A minute or more per run is best."
+                                                        ToolTip="Tries one setting per benchmark run and keeps what measurably helps."/>
+                                            </StackPanel>
+                                            <TextBlock x:Name="TxtTuneIntro" Style="{StaticResource CaptionText}" Margin="0,2,0,10" TextWrapping="Wrap"/>
+                                            <Border x:Name="TuneNow" Background="{DynamicResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10" Margin="0,0,0,10">
+                                                <StackPanel>
+                                                    <TextBlock x:Name="TxtTuneStep" Style="{StaticResource BodyText}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="TxtTuneDo" Style="{StaticResource CaptionText}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                                </StackPanel>
+                                            </Border>
+                                            <ItemsControl x:Name="ListTune" Focusable="False">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="0,2">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox IsChecked="{Binding Selected, Mode=TwoWay}" IsEnabled="{Binding CanToggle}" VerticalAlignment="Top"
+                                                                      AutomationProperties.Name="{Binding Label}" MinWidth="0" Margin="0,0,4,0"/>
+                                                            <StackPanel Grid.Column="1" Margin="0,5,12,0">
+                                                                <TextBlock Text="{Binding Label}" Style="{StaticResource BodyText}"/>
+                                                                <TextBlock Text="{Binding Detail}" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                                                            </StackPanel>
+                                                            <TextBlock Grid.Column="2" Text="{Binding Status}" Style="{StaticResource BodyText}" FontWeight="SemiBold" Margin="0,5,0,0"
+                                                                       Foreground="{Binding Better, Converter={StaticResource BetterBrush}}"/>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                                <Button x:Name="BtnTuneStart" Content="Start auto-tune" Click="TuneStart_Click" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,0"/>
+                                                <Button x:Name="BtnTuneKeep" Content="Stop, keep what helped" Click="TuneStopKeep_Click" Margin="0,0,8,0"/>
+                                                <Button x:Name="BtnTuneUndo" Content="Stop and undo all" Click="TuneStopUndo_Click" Margin="0,0,8,0"/>
+                                                <Button x:Name="BtnTuneClear" Content="Done" Click="TuneClear_Click"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </TabItem>
+
                             <!-- ======== SHADERS ======== -->
                             <TabItem Header="Shaders">
                                 <StackPanel Margin="0,16,0,0">
@@ -927,6 +1085,23 @@
                                                     <TextBlock x:Name="TxtPrepare" Style="{StaticResource CaptionText}" Margin="0,4,0,0"/>
                                                 </StackPanel>
                                             </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- GLIDEPATH 0.6.2: recipes made from the player's own recording -->
+                                    <Border Style="{StaticResource Card}" Padding="20,16" Margin="0,16,0,0">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="Shader recipe" Style="{StaticResource SectionText}" FontSize="16"/>
+                                                <Button Style="{StaticResource InfoButton}" Click="Info_Click"
+                                                        Tag="Shader recipe|A recipe lists the shaders a game uses, made from what Glidepath remembered while you played. It holds no shader code: only each pipeline's settings and the fingerprints of its shaders. With 'Build shaders before the game needs them' on, Glidepath finds those shaders in the game's memory as levels load and builds them before the game asks, so even a first play is smooth.&#x0a;&#x0a;For you, the remembered shaders already do this. A recipe helps other players: save one to share, or load one someone made for the same game version.|A recipe only works with the game version it was made with (it checks the game's exe)."
+                                                        ToolTip="Make a recipe from your play to share, or load one someone else made."/>
+                                            </StackPanel>
+                                            <TextBlock x:Name="TxtRecipeMake" Style="{StaticResource CaptionText}" Margin="0,4,0,14" TextWrapping="Wrap"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button x:Name="BtnRecipeSave" Content="Save a recipe to share…" Click="RecipeSave_Click" Margin="0,0,8,0"/>
+                                                <Button x:Name="BtnRecipeLoad" Content="Use a recipe file…" Click="RecipeLoad_Click"/>
+                                            </StackPanel>
                                         </StackPanel>
                                     </Border>
                                 </StackPanel>

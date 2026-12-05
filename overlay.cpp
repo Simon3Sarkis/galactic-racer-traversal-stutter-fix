@@ -15,6 +15,10 @@
 //  of its own twice a second (NVIDIA cards through the driver's nvml.dll, any
 //  card's load through Windows' GPU counters).
 //
+//  In Direct3D 11 games (0.6.2) it is drawn on the game's immediate context,
+//  inside a device context state of its own (SwapDeviceContextState), so none
+//  of the game's state is touched; the same shaders, font and panel.
+//
 //  Off by default. [Overlay] Overlay = 1 shows it from the start, 2 waits for
 //  the key (F10 by default) which shows and hides it at any time.
 // ============================================================================
@@ -23,6 +27,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <d3d11_1.h>   // GLIDEPATH 0.6.2: Direct3D 11 games
 #include <psapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -46,6 +51,8 @@ HRESULT GpOwnCommitted(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_H
                        D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp);
 HRESULT GpOwnGraphicsPso(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp);
 void    PsoCounts(long* compiledInGame, long* held);
+void    PacingBenchState(int* on, double* sec, int* limit, int* justSaved);
+extern volatile LONG g_gpApi;   // glidepath.cpp: 11 or 12 once the game's renderer is known
 
 static PFN_Log s_log;
 #define OLOG(...) do { if (s_log) s_log(__VA_ARGS__); } while (0)
@@ -333,6 +340,13 @@ static DWORD WINAPI StatsThread(LPVOID)
         _snprintf_s(r[7].c[1], 40, _TRUNCATE, "%ld new", compiled);
         _snprintf_s(r[7].c[2], 40, _TRUNCATE, "%ld ready", held);
         r[7].c[3][0] = 0;
+        if (g_gpApi == 11)
+        {   // GLIDEPATH 0.6.2: in DirectX 11 the driver keeps memory and shaders; Glidepath's fixes don't apply
+            _snprintf_s(r[6].c[1], 40, _TRUNCATE, "-");
+            _snprintf_s(r[6].c[2], 40, _TRUNCATE, "DX11: driver");
+            _snprintf_s(r[7].c[1], 40, _TRUNCATE, "by the driver");
+            r[7].c[2][0] = 0;
+        }
         _snprintf_s(r[8].c[0], 40, _TRUNCATE, "LAST");
         LONG lf = s_lastHitchFrame;
         if (lf < 0) { _snprintf_s(r[8].c[1], 40, _TRUNCATE, "no hitch yet"); }
@@ -349,8 +363,14 @@ static DWORD WINAPI StatsThread(LPVOID)
         _snprintf_s(info[0], 96, _TRUNCATE, "%s", gpu[0] ? gpu : "Graphics card: waiting for the game");
         _snprintf_s(info[1], 96, _TRUNCATE, "%s", cpu);
         const char* hdr = s_bbFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? " | HDR (scRGB)" : s_bbFmt == DXGI_FORMAT_R10G10B10A2_UNORM ? " | 10-bit" : "";
-        _snprintf_s(info[2], 96, _TRUNCATE, "%u x %u | %s | DirectX 12%s", s_bbW, s_bbH, s_fullscreen ? "fullscreen" : "windowed / borderless", hdr);
-        _snprintf_s(info[3], 96, _TRUNCATE, "Glidepath %s | %s hides this", gp.version ? gp.version : "", s_key);
+        _snprintf_s(info[2], 96, _TRUNCATE, "%u x %u | %s | DirectX %d%s", s_bbW, s_bbH, s_fullscreen ? "fullscreen" : "windowed / borderless",
+                    g_gpApi == 11 ? 11 : 12, hdr);
+        int bOn = 0, bLim = 0, bSaved = 0; double bSec = 0;
+        PacingBenchState(&bOn, &bSec, &bLim, &bSaved);
+        if (bOn && bLim) _snprintf_s(info[3], 96, _TRUNCATE, "Benchmark running: %.0f of %d s", bSec, bLim);
+        else if (bOn) _snprintf_s(info[3], 96, _TRUNCATE, "Benchmark running: %.0f s (the key again ends it)", bSec);
+        else if (bSaved) _snprintf_s(info[3], 96, _TRUNCATE, "Benchmark run saved - compare it in Glidepath Manager");
+        else _snprintf_s(info[3], 96, _TRUNCATE, "Glidepath %s | %s hides this", gp.version ? gp.version : "", s_key);
 
         AcquireSRWLockExclusive(&s_textLock);
         memcpy(s_rows, r, sizeof(r));
@@ -478,6 +498,7 @@ void OverlayDeviceLost()
     AcquireSRWLockExclusive(&s_gfxLock);
     ReleaseAll();
     ReleaseSRWLockExclusive(&s_gfxLock);
+    // (Direct3D 11 objects are made again when the game's device changes; Draw11 compares it every frame)
 }
 
 static bool Fail(const char* what, HRESULT hr)
@@ -740,6 +761,8 @@ void OverlayOnFrame(double ms, int hitchCause)
     InterlockedExchange(&s_frames, i + 1);
 }
 
+static const char* Draw11(IDXGISwapChain* sc, ID3D11Device* dev);   // below
+
 void OverlayOnPresent(IDXGISwapChain* sc)
 {
     if (!s_mode || s_failed || !sc) return;
@@ -757,6 +780,20 @@ void OverlayOnPresent(IDXGISwapChain* sc)
     if (!s_visible) return;
     if (!TryAcquireSRWLockExclusive(&s_gfxLock)) return;
 
+    {   // GLIDEPATH 0.6.2: a Direct3D 11 swap chain hands out the game's device
+        ID3D11Device* d11 = NULL;
+        if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d11))) && d11)
+        {
+            static const char* last11 = "";
+            static int changes11 = 0;
+            const char* w = Draw11(sc, d11);
+            d11->Release();
+            if (strcmp(w, last11) && changes11++ < 12) OLOG("OVERLAY: %s%s", strcmp(w, "drawing") ? "frame skipped: " : "", w);
+            last11 = w;
+            ReleaseSRWLockExclusive(&s_gfxLock);
+            return;
+        }
+    }
     IDXGISwapChain3* sc3 = NULL;
     ID3D12CommandQueue* q = NULL;
     ID3D12Device* dev = NULL;
@@ -868,6 +905,167 @@ void OverlayOnPresent(IDXGISwapChain* sc)
     }
     Rel(bb); Rel(dev); Rel(q); Rel(sc3);
     ReleaseSRWLockExclusive(&s_gfxLock);
+}
+
+// ============================================================================
+// GLIDEPATH 0.6.2: Direct3D 11. Drawn on the game's immediate context inside a
+// context state of our own (ID3D11DeviceContext1::SwapDeviceContextState):
+// the game's whole pipeline state is put aside and comes back as it was.
+// ============================================================================
+static ID3D11Device* s11_dev;
+static ID3DDeviceContextState* s11_state;
+static ID3D11VertexShader* s11_vs;
+static ID3D11PixelShader* s11_ps;
+static ID3D11InputLayout* s11_il;
+static ID3D11Buffer *s11_vb, *s11_cb;
+static ID3D11Texture2D* s11_atlas;
+static ID3D11ShaderResourceView* s11_srv;
+static ID3D11SamplerState* s11_samp;
+static ID3D11BlendState* s11_blend;
+static ID3D11RasterizerState* s11_rs;
+static ID3D11DepthStencilState* s11_ds;
+
+static void Release11()
+{
+    Rel(s11_ds); Rel(s11_rs); Rel(s11_blend); Rel(s11_samp); Rel(s11_srv); Rel(s11_atlas);
+    Rel(s11_cb); Rel(s11_vb); Rel(s11_il); Rel(s11_ps); Rel(s11_vs); Rel(s11_state); Rel(s11_dev);
+}
+
+static bool Fail11(const char* what, HRESULT hr)
+{
+    OLOG("OVERLAY: %s failed (0x%08lX) - the overlay is off for this session", what, (unsigned long)hr);
+    s_failed = true;
+    Release11();
+    return false;
+}
+
+static bool Create11(ID3D11Device* dev, UINT bbHeight)
+{
+    s11_dev = dev; dev->AddRef();
+    HRESULT hr;
+    ID3D11Device1* d1 = NULL;
+    if (FAILED(hr = dev->QueryInterface(IID_PPV_ARGS(&d1)))) return Fail11("Direct3D 11.1 (ID3D11Device1)", hr);
+    D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
+    UINT csFlags = (dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
+    hr = d1->CreateDeviceContextState(csFlags, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1), NULL, &s11_state);
+    d1->Release();
+    if (FAILED(hr)) return Fail11("context state", hr);
+    if (FAILED(hr = dev->CreateVertexShader(g_overlayVS, sizeof(g_overlayVS), NULL, &s11_vs))) return Fail11("vertex shader (feature level 11 needed)", hr);
+    if (FAILED(hr = dev->CreatePixelShader(g_overlayPS, sizeof(g_overlayPS), NULL, &s11_ps))) return Fail11("pixel shader", hr);
+    D3D11_INPUT_ELEMENT_DESC il[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+    if (FAILED(hr = dev->CreateInputLayout(il, 3, g_overlayVS, sizeof(g_overlayVS), &s11_il))) return Fail11("input layout", hr);
+    D3D11_BUFFER_DESC bd = { (UINT)(MAXV * sizeof(Vtx)), D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+    if (FAILED(hr = dev->CreateBuffer(&bd, NULL, &s11_vb))) return Fail11("vertex buffer", hr);
+    D3D11_BUFFER_DESC cd = { 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+    if (FAILED(hr = dev->CreateBuffer(&cd, NULL, &s11_cb))) return Fail11("constant buffer", hr);
+    int px = (int)(15.0 * (bbHeight ? bbHeight : 1080) / 1080.0 * s_sizePct / 100.0 + 0.5);
+    if (px < 10) px = 10; if (px > 64) px = 64;
+    if (!BuildAtlas(px)) return Fail11("font", E_FAIL);
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = s_atlasW; td.Height = s_atlasH; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8_UNORM;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init = { s_atlasPixels.data(), (UINT)s_atlasW, 0 };
+    if (FAILED(hr = dev->CreateTexture2D(&td, &init, &s11_atlas))) return Fail11("font texture", hr);
+    if (FAILED(hr = dev->CreateShaderResourceView(s11_atlas, NULL, &s11_srv))) return Fail11("font view", hr);
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(hr = dev->CreateSamplerState(&sd, &s11_samp))) return Fail11("sampler", hr);
+    D3D11_BLEND_DESC bl = {};
+    D3D11_RENDER_TARGET_BLEND_DESC& b = bl.RenderTarget[0];
+    b.BlendEnable = TRUE;
+    b.SrcBlend = D3D11_BLEND_SRC_ALPHA; b.DestBlend = D3D11_BLEND_INV_SRC_ALPHA; b.BlendOp = D3D11_BLEND_OP_ADD;
+    b.SrcBlendAlpha = D3D11_BLEND_ONE; b.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA; b.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    b.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(hr = dev->CreateBlendState(&bl, &s11_blend))) return Fail11("blend state", hr);
+    D3D11_RASTERIZER_DESC rd = {};
+    rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+    if (FAILED(hr = dev->CreateRasterizerState(&rd, &s11_rs))) return Fail11("rasterizer state", hr);
+    D3D11_DEPTH_STENCIL_DESC dd = {};
+    dd.DepthEnable = FALSE; dd.StencilEnable = FALSE;
+    if (FAILED(hr = dev->CreateDepthStencilState(&dd, &s11_ds))) return Fail11("depth state", hr);
+    OLOG("OVERLAY: ready for Direct3D 11 (font %d px, atlas %dx%d)", px, s_atlasW, s_atlasH);
+    return true;
+}
+
+// Returns what happened this frame, for the log.
+static const char* Draw11(IDXGISwapChain* sc, ID3D11Device* dev)
+{
+    DXGI_SWAP_CHAIN_DESC d = {};
+    if (FAILED(sc->GetDesc(&d)) || !d.BufferDesc.Width || !d.BufferDesc.Height) return "no picture size (minimised?)";
+    static UINT checks = 0;
+    if (checks++ % 120 == 0) { BOOL fs = FALSE; sc->GetFullscreenState(&fs, NULL); s_fullscreen = fs ? 1 : 0; }
+    UINT W = d.BufferDesc.Width, H = d.BufferDesc.Height;
+    s_bbW = W; s_bbH = H; s_bbFmt = d.BufferDesc.Format;
+    if (dev != s11_dev) { Release11(); if (!Create11(dev, H)) return "setting up its graphics objects failed"; }
+    int want = (int)(15.0 * H / 1080.0 * s_sizePct / 100.0 + 0.5);
+    if (abs(want - s_fontPx) > s_fontPx / 4) { Release11(); if (!Create11(dev, H)) return "setting up its graphics objects failed"; }
+    if (!s_luidSet)
+    {
+        IDXGIDevice* xd = NULL; IDXGIAdapter* ad = NULL; DXGI_ADAPTER_DESC ade = {};
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&xd))) && SUCCEEDED(xd->GetAdapter(&ad)) && SUCCEEDED(ad->GetDesc(&ade)))
+        { s_luid = ade.AdapterLuid; InterlockedExchange(&s_luidSet, 1); }
+        Rel(ad); Rel(xd);
+    }
+    ID3D11Texture2D* bb = NULL;
+    if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return "the back buffer";
+    ID3D11RenderTargetView* rtv = NULL;
+    HRESULT hr = dev->CreateRenderTargetView(bb, NULL, &rtv);
+    bb->Release();
+    if (FAILED(hr) || !rtv) return "a view of the back buffer";
+    ID3D11DeviceContext* ctx = NULL;
+    dev->GetImmediateContext(&ctx);
+    ID3D11DeviceContext1* c1 = NULL;
+    if (!ctx || FAILED(ctx->QueryInterface(IID_PPV_ARGS(&c1)))) { Rel(ctx); rtv->Release(); return "the immediate context"; }
+    ctx->Release();
+
+    BuildPanel((float)W, (float)H);
+    ID3DDeviceContextState* prev = NULL;
+    c1->SwapDeviceContextState(s11_state, &prev);   // the game's state, put aside
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    const char* why = "drawing";
+    if (SUCCEEDED(c1->Map(s11_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+    {
+        memcpy(m.pData, s_v.data(), s_v.size() * sizeof(Vtx));
+        c1->Unmap(s11_vb, 0);
+        if (SUCCEEDED(c1->Map(s11_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        {
+            float consts[4] = { 2.0f / W, 2.0f / H, d.BufferDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 2.5f : 1.0f, 0 };
+            memcpy(m.pData, consts, sizeof(consts));
+            c1->Unmap(s11_cb, 0);
+        }
+        UINT stride = sizeof(Vtx), off = 0;
+        c1->IASetInputLayout(s11_il);
+        c1->IASetVertexBuffers(0, 1, &s11_vb, &stride, &off);
+        c1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        c1->VSSetShader(s11_vs, NULL, 0);
+        c1->VSSetConstantBuffers(0, 1, &s11_cb);
+        c1->PSSetShader(s11_ps, NULL, 0);
+        c1->PSSetConstantBuffers(0, 1, &s11_cb);
+        c1->PSSetShaderResources(0, 1, &s11_srv);
+        c1->PSSetSamplers(0, 1, &s11_samp);
+        float bf[4] = { 0, 0, 0, 0 };
+        c1->OMSetBlendState(s11_blend, bf, 0xFFFFFFFF);
+        c1->OMSetDepthStencilState(s11_ds, 0);
+        c1->RSSetState(s11_rs);
+        D3D11_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 };
+        c1->RSSetViewports(1, &vp);
+        c1->OMSetRenderTargets(1, &rtv, NULL);
+        if (!s_v.empty()) c1->Draw((UINT)s_v.size(), 0);
+        ID3D11RenderTargetView* none = NULL;
+        c1->OMSetRenderTargets(1, &none, NULL);   // our state object doesn't keep the game's back buffer alive
+    }
+    else why = "the vertex buffer";
+    c1->SwapDeviceContextState(prev, NULL);           // and the game's state back
+    Rel(prev);
+    c1->Release();
+    rtv->Release();
+    return why;
 }
 
 void OverlayInit(const char* ini)

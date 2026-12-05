@@ -91,6 +91,7 @@
 #include <intrin.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <d3d11.h>   // GLIDEPATH 0.6.2: Direct3D 11 games (frame timing, cap, overlay)
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,13 +118,18 @@ extern "C" BOOL  GP_PlaySoundA(LPCSTR, HMODULE, DWORD);
 #define PlaySoundA              GP_PlaySoundA
 void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN);   // ue5.cpp
 static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), logged by InitThread
+int  SafeModeStart(const char* dir, const char* ini, char* effIni, size_t effN, char* summary, size_t sumN);   // safemode.cpp (0.6.2)
+void SafeModeNoteExit(DWORD code);
+void SafeModeNoteGpuCrash();
+static char g_safeSummary[512] = "";   // what SafeModeStart decided (DllMain), logged by InitThread
+static char g_safeIni[MAX_PATH] = "";  // safe mode: the copy of glidepath.ini this launch reads
 #pragma comment(lib, "advapi32.lib")   // RegGetValue, for the SYSTEM line
 #pragma comment(lib, "shell32.lib")   // SHGetFolderPath, for the pool test's desktop folder
 
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.6.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.6.2";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -465,6 +471,15 @@ static const char* DEFAULT_INI =
 "; 2 = also Windows' DRED page faults, 3 = also every GPU command (slow)\n"
 "CrashInfo = 1\n"
 "\n"
+"; (read at launch) Safe mode: after two crashed launches in a row, the next ones start\n"
+"; with the optional and experimental parts off (glidepath_safe.ini, a copy of this file);\n"
+"; two more crashes and Glidepath stays out of the game. Changing this file ends it.\n"
+"SafeMode = 1\n"
+"\n"
+"; (read at launch) DirectX 11 games: the frame rate cap, frame times, benchmarks, the stats\n"
+"; panel and LowLatency. The memory and shader fixes are DirectX 12 only. 0 = leave them alone.\n"
+"Direct3D11 = 1\n"
+"\n"
 "; DEVELOPMENT (live). Also suballocate textures the GPU writes itself (UAV).\n"
 "; Off by default: compressed GPU-written textures in reused memory can show\n"
 "; leftover data. 0 = off (default), 1 = on\n"
@@ -492,6 +507,26 @@ static const char* DEFAULT_INI =
 "\n"
 "; The panel's font: any font installed in Windows (Arial, Segoe UI, Bahnschrift, Calibri, Verdana...)\n"
 "Font = Arial\n"
+"\n"
+"[Benchmark]\n"
+"\n"
+"; (read at launch) A key that starts a timed benchmark run: play the same part of the game\n"
+"; each time, and Glidepath Manager compares up to three runs (average, 1% and 0.1% lows).\n"
+"; Runs are saved to glidepath_benchmarks next to the game; the last 30 are kept.\n"
+"Key = F7\n"
+"\n"
+"; How long a run lasts, in seconds of play; 0 = until the key is pressed again\n"
+"Seconds = 60\n"
+"\n"
+"[Prefetch]\n"
+"\n"
+"; (read at launch) Notes which parts of the game's files it reads while you play, and at the next\n"
+"; launch reads them ahead into Windows' file cache (slowly, in the background), so levels and\n"
+"; streamed assets come from RAM instead of the drive. Helps most on hard drives and SATA SSDs.\n"
+"; Skipped when less than 4 GB of RAM is free. Windows drops the cache by itself when it needs RAM.\n"
+"Prefetch = 0\n"
+"; The most it reads ahead, in MB. 0 = automatic (40% of free RAM, at most 16 GB).\n"
+"MaxMB = 0\n"
 "\n"
 "[Diagnostics]\n"
 "\n"
@@ -656,6 +691,7 @@ static void LoadConfig()
             g_files.iniCreated = true;
         }
     }
+    if (g_safeIni[0]) strcpy_s(g_files.iniPath, sizeof(g_files.iniPath), g_safeIni);   // GLIDEPATH 0.6.2: safe mode
     ReadConfig(g_cfg, Config());    // every key; a missing one = its default
 }
 
@@ -1157,6 +1193,17 @@ void PacingOnFrame(double ms, bool fixOn, bool limited);
 void PacingMark();
 void PacingWindowLows(char* out, size_t n);
 void PacingTick(bool autoCapWanted);
+void PacingBenchInit(const char* ini, const char* dir, int seconds);   // GLIDEPATH 0.6.2: benchmark runs
+void LatencyInit(const char* ini, void (*log)(const char*, ...));    // latency.cpp (0.6.2): [FrameRate] LowLatency
+bool LatencyWanted();
+void LatencyNoteQueue(ID3D12CommandQueue* q);
+void LatencyAfterPresent(IDXGISwapChain* sc);
+void PrefetchSetLog(void (*fn)(const char*, ...));                    // prefetch.cpp (0.6.2)
+bool PrefetchInit(const char* ini, const char* dir);
+void PrefetchNoteRead(HANDLE h, ULONG length, LARGE_INTEGER* offset);
+void PrefetchNoteClose(HANDLE h);
+int  PacingBenchToggle();
+void PacingBenchState(int* on, double* sec, int* limit, int* justSaved);
 void PacingNoteWindow(HWND w);
 int  PacingAutoFps();
 void UeConSetLog(void (*fn)(const char*, ...));   // uecon.cpp (experimental)
@@ -3322,7 +3369,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); OverlayOnPresent(sc); }
     HRESULT hr = o_Present(sc, sync, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
-    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
+    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) { LatencyAfterPresent(sc); LimitFrame(); }
     --t_inPresent;
     return hr;
 }
@@ -3333,7 +3380,7 @@ static HRESULT STDMETHODCALLTYPE h_Present1(IDXGISwapChain1* sc, UINT sync, UINT
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); OverlayOnPresent(sc); }
     HRESULT hr = o_Present1(sc, sync, flags, pp);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
-    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
+    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) { LatencyAfterPresent(sc); LimitFrame(); }
     --t_inPresent;
     return hr;
 }
@@ -3350,7 +3397,7 @@ static HRESULT STDMETHODCALLTYPE h_PresentVt(IDXGISwapChain* sc, UINT sync, UINT
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { NoteDisplay(sc); OverlayOnPresent(sc); }
     HRESULT hr = ((PFN_PRESENT)g_presentCode[0])(sc, sync, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
-    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
+    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) { LatencyAfterPresent(sc); LimitFrame(); }
     --t_inPresent;
     return hr;
 }
@@ -3359,7 +3406,7 @@ static HRESULT STDMETHODCALLTYPE h_Present1Vt(IDXGISwapChain1* sc, UINT sync, UI
     if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { NoteDisplay(sc); OverlayOnPresent(sc); }
     HRESULT hr = ((PFN_PRESENT1)g_presentCode[1])(sc, sync, flags, pp);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
-    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
+    if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) { LatencyAfterPresent(sc); LimitFrame(); }
     --t_inPresent;
     return hr;
 }
@@ -3411,6 +3458,7 @@ static bool CasHandle(HANDLE h)
 static LONG NTAPI h_NtReadFile(HANDLE file, HANDLE event, PVOID apc, PVOID apcCtx, IoStatusLite* iosb,
                                PVOID buffer, ULONG length, LARGE_INTEGER* offset, ULONG* key)
 {
+    PrefetchNoteRead(file, length, offset);   // GLIDEPATH 0.6.2: what the game reads, for the next launch
     int rate = g_cfg.dataReadMBs;
     if (rate > 0 && length >= THROTTLE_MIN_BYTES && !t_inReadHook)
     {
@@ -3445,6 +3493,24 @@ static LONG NTAPI h_NtReadFile(HANDLE file, HANDLE event, PVOID apc, PVOID apcCt
         else InterlockedIncrement64(&g_thPassed);
     }
     return o_NtReadFile(file, event, apc, apcCtx, iosb, buffer, length, offset, key);
+}
+
+// GLIDEPATH 0.6.2: a closed handle's value is reused, so prefetch.cpp forgets what it was
+typedef LONG (NTAPI* PFN_NtClose)(HANDLE);
+static PFN_NtClose o_NtClose = NULL;
+static LONG NTAPI h_NtClose(HANDLE h)
+{
+    PrefetchNoteClose(h);
+    return o_NtClose(h);
+}
+
+// GLIDEPATH 0.6.2: how the game ends (its exit code) decides whether the launch counts as a crash (safemode.cpp)
+typedef LONG (NTAPI* PFN_NtTerminateProcess)(HANDLE, LONG);
+static PFN_NtTerminateProcess o_NtTerminateProcess = NULL;
+static LONG NTAPI h_NtTerminateProcess(HANDLE h, LONG status)
+{
+    if (!h || h == GetCurrentProcess() || GetProcessId(h) == GetCurrentProcessId()) SafeModeNoteExit((DWORD)status);
+    return o_NtTerminateProcess(h, status);
 }
 
 // Expires the handle classifications and reports what the cap did.
@@ -3528,8 +3594,10 @@ static void PresentHookCheck()
                 "frames are timed at the kernel present call from here", i ? "Present1" : "Present", was);
             InterlockedExchange(&g_kmtFrames, 1);
         }
-        // the in-game overlay draws from the vtable slot from here (frames stay timed at the kernel call)
-        if (OverlayWanted() && g_presentVt)
+        // the in-game overlay, the frame rate cap and LowLatency run from the vtable slot from here
+        // (frames stay timed at the kernel call). GLIDEPATH 0.6.2: not only for the overlay - with
+        // RivaTuner running and the panel off, the cap never ran.
+        if (g_presentVt)
         {
             int idx = i ? VT_Present1 : VT_Present;
             void* det = i ? (void*)h_Present1Vt : (void*)h_PresentVt;
@@ -3539,7 +3607,8 @@ static void PresentHookCheck()
             {
                 InterlockedExchangePointer(slot, det);
                 VirtualProtect(slot, sizeof(void*), old, &old);
-                Log("OVERLAY: %s is drawn from the swap chain's vtable now (the other hook runs after it)", i ? "Present1" : "Present");
+                Log("PRESENT: %s runs from the swap chain's vtable now (the other hook runs after it) - the stats panel, "
+                    "the frame rate cap and LowLatency go on working", i ? "Present1" : "Present");
             }
         }
         memcpy(g_presentBytes[i], p, sizeof(g_presentBytes[i]));
@@ -3547,6 +3616,43 @@ static void PresentHookCheck()
 }
 
 static volatile LONG g_gameQueues = 0;   // real command queues created by the game (not Glidepath's probe queue)
+
+// Present / Present1 hooked on their code, found through a probe swap chain's vtable. Shared by the Direct3D 12
+// and (0.6.2) Direct3D 11 setups: DXGI's swap chain code is the same for both, so whichever comes second finds
+// it hooked already and only takes over the vtable for the RivaTuner fallback.
+static void HookPresentFrom(IDXGISwapChain1* sc, const char* api)
+{
+    void** vt = *(void***)sc;
+    struct { int idx; void* det; void** orig; const char* name; } fns[] = {
+        { VT_Present,  (void*)h_Present,  (void**)&o_Present,  "Present" },
+        { VT_Present1, (void*)h_Present1, (void**)&o_Present1, "Present1" },
+    };
+    HookLock lock;
+    for (int k = 0; k < 2; ++k)
+    {
+        auto& f = fns[k];
+        void* target = vt[f.idx];
+        if (target == g_presentCode[k])
+        {
+            g_presentVt = vt;
+            Log("setup: %s already hooked - %s swap chains use the same code", f.name, api);
+            continue;
+        }
+        MH_STATUS s = MH_CreateHook(target, f.det, f.orig);
+        if (s == MH_OK) s = MH_EnableHook(target);
+        if (s == MH_OK)
+        {
+            g_presentCode[k] = target;
+            g_presentVt = vt;
+            memcpy(g_presentBytes[k], target, sizeof(g_presentBytes[k]));
+        }
+        char mod[MAX_PATH]; UINT_PTR base;
+        ModuleOf(target, mod, sizeof(mod), &base);
+        Log("setup: %s %s for %s (code at %s+0x%llX%s)", f.name, s == MH_OK ? "hooked" : MH_StatusToString(s), api,
+            strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, (unsigned long long)((UINT_PTR)target - base),
+            _stricmp(strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, "dxgi.dll") ? "; the slot was already redirected" : "");
+    }
+}
 
 static DWORD WINAPI PresentHookThread(LPVOID param)
 {
@@ -3596,33 +3702,7 @@ static DWORD WINAPI PresentHookThread(LPVOID param)
         sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         if (FAILED(fac->CreateSwapChainForHwnd(q, hwnd, &sd, NULL, NULL, &sc))) fail = "probe swap chain";
     }
-    if (!fail)
-    {
-        void** vt = *(void***)sc;
-        struct { int idx; void* det; void** orig; const char* name; } fns[] = {
-            { VT_Present,  (void*)h_Present,  (void**)&o_Present,  "Present" },
-            { VT_Present1, (void*)h_Present1, (void**)&o_Present1, "Present1" },
-        };
-        HookLock lock;
-        for (auto& f : fns)
-        {
-            void* target = vt[f.idx];
-            MH_STATUS s = MH_CreateHook(target, f.det, f.orig);
-            if (s == MH_OK) s = MH_EnableHook(target);
-            if (s == MH_OK)
-            {
-                int k = f.det == (void*)h_Present ? 0 : 1;
-                g_presentCode[k] = target;
-                g_presentVt = vt;
-                memcpy(g_presentBytes[k], target, sizeof(g_presentBytes[k]));
-            }
-            char mod[MAX_PATH]; UINT_PTR base;
-            ModuleOf(target, mod, sizeof(mod), &base);
-            Log("setup: %s %s (code at %s+0x%llX%s)", f.name, s == MH_OK ? "hooked" : MH_StatusToString(s),
-                strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, (unsigned long long)((UINT_PTR)target - base),
-                _stricmp(strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, "dxgi.dll") ? "; the slot was already redirected" : "");
-        }
-    }
+    if (!fail) HookPresentFrom(sc, "Direct3D 12");
     else Log("setup: Present hook NOT INSTALLED (%s failed) - no frame timing; PresentMon still lines up by QPC", fail);
     FillVram(dev);
     SubPrewarm(dev);
@@ -3633,6 +3713,108 @@ static DWORD WINAPI PresentHookThread(LPVOID param)
     UnregisterClassA(wc.lpszClassName, g_files.module);
     dev->Release();
     return 0;
+}
+
+// ============================================================================
+// GLIDEPATH 0.6.2: Direct3D 11 games
+// ----------------------------------------------------------------------------
+// The memory and shader fixes are DirectX 12 things (in DirectX 11 the driver
+// manages both), but everything that hangs off Present works the same way: the
+// frame rate cap, frame times and the session report, benchmark runs, the
+// stats panel and LowLatency. When the game makes a Direct3D 11 device and no
+// Direct3D 12 device follows, Present is hooked through a probe swap chain on a
+// small device of Glidepath's own - the game's device is never used for it.
+// ============================================================================
+typedef HRESULT (WINAPI* PFN_D3D11CreateDevice)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*,
+                                                UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+typedef HRESULT (WINAPI* PFN_D3D11CreateDeviceAndSwapChain)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*,
+                                                UINT, UINT, const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**,
+                                                D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+static volatile LONG g_devicePatched = 0;   // a Direct3D 12 device of the game's is patched
+static PFN_D3D11CreateDevice o_D3D11CreateDevice;
+static PFN_D3D11CreateDeviceAndSwapChain o_D3D11CreateDeviceAndSwapChain;
+static volatile LONG g_d3d11Started = 0;
+static thread_local int t_ownD3D11 = 0;
+volatile LONG g_gpApi = 0;   // 11 or 12 once the game's renderer is known (the overlay's info line, the session report)
+
+static DWORD WINAPI D3D11SetupThread(LPVOID param)
+{
+    D3D_FEATURE_LEVEL fl = (D3D_FEATURE_LEVEL)(UINT_PTR)param;
+    // a Direct3D 12 game can make a Direct3D 11 device too (video playback, a launcher screen): give
+    // its Direct3D 12 device time to show up first
+    for (int waited = 0; waited < 3000 && !g_devicePatched; waited += 50) Sleep(50);
+    if (g_devicePatched)
+    {
+        Log("setup: the game made a Direct3D 11 device too; it draws with Direct3D 12, so that's the one Glidepath follows");
+        return 0;
+    }
+    InterlockedExchange(&g_gpApi, 11);
+    Log("setup: DIRECT3D 11 - the game made a Direct3D 11 device (feature level %d_%d) and no Direct3D 12 one. "
+        "The frame rate cap, frame times, benchmarks, the stats panel and LowLatency work here; the shader and "
+        "memory fixes are for DirectX 12 games and stay idle", (fl >> 12) & 0xF, (fl >> 8) & 0xF);
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = g_files.module;
+    wc.lpszClassName = "glidepath_probe11";
+    RegisterClassA(&wc);
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "", WS_POPUP, 0, 0, 8, 8, NULL, NULL, g_files.module, NULL);
+    const char* fail = NULL;
+    ID3D11Device* dev = NULL;
+    IDXGIFactory2* fac = NULL;
+    IDXGISwapChain1* sc = NULL;
+    HRESULT hr = E_FAIL;
+    t_ownD3D11 = 1;   // Glidepath's own device: not the game's
+    if (o_D3D11CreateDevice)
+    {
+        hr = o_D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, NULL);
+        if (FAILED(hr)) hr = o_D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, NULL);
+    }
+    t_ownD3D11 = 0;
+    PFN_CreateDXGIFactory2 pCreate = (PFN_CreateDXGIFactory2)GetProcAddress(LoadLibraryA("dxgi.dll"), "CreateDXGIFactory2");
+    if (!hwnd) fail = "probe window";
+    else if (FAILED(hr) || !dev) fail = "probe device";
+    else if (!pCreate || FAILED(pCreate(0, IID_PPV_ARGS(&fac)))) fail = "DXGI factory";
+    else
+    {
+        DXGI_SWAP_CHAIN_DESC1 sd = {};
+        sd.Width = 8; sd.Height = 8; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (FAILED(fac->CreateSwapChainForHwnd(dev, hwnd, &sd, NULL, NULL, &sc))) fail = "probe swap chain";
+    }
+    if (!fail) HookPresentFrom(sc, "Direct3D 11");
+    else Log("setup: Present hook NOT INSTALLED for Direct3D 11 (%s failed) - no frame timing", fail);
+    if (sc) sc->Release();
+    if (fac) fac->Release();
+    if (dev) dev->Release();
+    if (hwnd) DestroyWindow(hwnd);
+    UnregisterClassA(wc.lpszClassName, g_files.module);
+    return 0;
+}
+
+static void D3D11DeviceMade(ID3D11Device* dev)
+{
+    if (t_ownD3D11 || !dev || g_devicePatched) return;
+    if (InterlockedCompareExchange(&g_d3d11Started, 1, 0) != 0) return;
+    HANDLE t = CreateThread(NULL, 0, D3D11SetupThread, (LPVOID)(UINT_PTR)dev->GetFeatureLevel(), 0, NULL);
+    if (t) CloseHandle(t);
+}
+
+static HRESULT WINAPI h_D3D11CreateDevice(IDXGIAdapter* a, D3D_DRIVER_TYPE dt, HMODULE sw, UINT flags, const D3D_FEATURE_LEVEL* fls,
+                                          UINT nfl, UINT sdk, ID3D11Device** pp, D3D_FEATURE_LEVEL* got, ID3D11DeviceContext** ctx)
+{
+    HRESULT hr = o_D3D11CreateDevice(a, dt, sw, flags, fls, nfl, sdk, pp, got, ctx);
+    if (SUCCEEDED(hr) && pp && *pp && dt != D3D_DRIVER_TYPE_NULL && dt != D3D_DRIVER_TYPE_REFERENCE) D3D11DeviceMade(*pp);
+    return hr;
+}
+
+static HRESULT WINAPI h_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* a, D3D_DRIVER_TYPE dt, HMODULE sw, UINT flags, const D3D_FEATURE_LEVEL* fls,
+                                                      UINT nfl, UINT sdk, const DXGI_SWAP_CHAIN_DESC* sd, IDXGISwapChain** sc,
+                                                      ID3D11Device** pp, D3D_FEATURE_LEVEL* got, ID3D11DeviceContext** ctx)
+{
+    HRESULT hr = o_D3D11CreateDeviceAndSwapChain(a, dt, sw, flags, fls, nfl, sdk, sd, sc, pp, got, ctx);
+    if (SUCCEEDED(hr) && pp && *pp && dt != D3D_DRIVER_TYPE_NULL && dt != D3D_DRIVER_TYPE_REFERENCE) D3D11DeviceMade(*pp);
+    return hr;
 }
 
 // ----------------------------------------------------------------------------
@@ -4182,7 +4364,7 @@ typedef HRESULT (WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, RE
 static PFN_D3D12CreateDevice o_D3D12CreateDevice;      // the d3d12.dll the mod's LoadLibrary found
 static PFN_D3D12CreateDevice o_D3D12CreateDeviceSys;   // Windows' own, when that was a replacement (I16)
 static volatile LONG g_foreignCalls = 0;               // calls the replacement's export saw
-static volatile LONG g_devicePatched = 0;
+// g_devicePatched: defined before the Direct3D 11 setup (0.6.2), which checks it
 static bool DeviceReady() { return g_devicePatched != 0; }
 
 // ----------------------------------------------------------------------------
@@ -4252,6 +4434,7 @@ static void STDMETHODCALLTYPE h_ExecuteCommandLists(ID3D12CommandQueue* q, UINT 
     InterlockedIncrement(&g_submitsAll);
     if (i >= 0) { InterlockedIncrement(&g_queues[i].submits); InterlockedAdd(&g_queues[i].lists, (LONG)n); }
     if (OverlayWanted() && (i < 0 || g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT)) OverlayNoteQueue(q);
+    if (LatencyWanted() && (i < 0 || g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT)) LatencyNoteQueue(q);   // GLIDEPATH 0.6.2
     if ((g_rtQueued > 0 || g_rtInFlight) && q != g_rtQ)   // GLIDEPATH 0.4: pooled render targets are initialized first
         RtInitFlush(q, i >= 0 && g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT);
     o_ExecuteCommandLists(q, n, lists);
@@ -5098,6 +5281,7 @@ static HRESULT STDMETHODCALLTYPE h_GetDeviceRemovedReason(ID3D12Device* d)
 // A failed Present: write the report right here, before the game can exit on it.
 static void CrashSeen(HRESULT presentHr)
 {
+    SafeModeNoteGpuCrash();   // GLIDEPATH 0.6.2: counts toward safe mode
     if (OverlayWanted()) OverlayDeviceLost();   // its objects must not keep the lost device alive
     if (!g_cfg.crashInfo || !g_crash.dev || g_crash.written) return;
     HRESULT r = DeviceReason();
@@ -5110,7 +5294,7 @@ static DWORD WINAPI CrashWatchThread(LPVOID)
     {
         Sleep(50);
         HRESULT r = DeviceReason();
-        if (r != S_OK) { WriteCrashFile(r, "the crash watcher"); break; }
+        if (r != S_OK) { SafeModeNoteGpuCrash(); WriteCrashFile(r, "the crash watcher"); break; }
     }
     return 0;
 }
@@ -5246,6 +5430,7 @@ static DWORD WINAPI CrashTestThread(LPVOID param)
 static void PatchDevice(ID3D12Device* dev, const char* how)
 {
     if (InterlockedCompareExchange(&g_devicePatched, 1, 0) != 0) return;
+    InterlockedExchange(&g_gpApi, 12);
     void** vt = *(void***)dev;
     int level = 0;
     {
@@ -5779,14 +5964,16 @@ static BYTE* MakeChime(const ChimeNote* notes, int count)
 // Called from the key thread only; plays without waiting. The mark key has its
 // own sound, FrameScope's mark tick: one short note, so it can't be taken for
 // on or off.
-enum Chime { CHIME_ON, CHIME_OFF, CHIME_MARK };
+enum Chime { CHIME_ON, CHIME_OFF, CHIME_MARK, CHIME_BENCH_START, CHIME_BENCH_DONE };
 static void PlayChime(Chime which)
 {
     static const ChimeNote RISING[] = { { 392, 110 }, { 587, 160 } };
     static const ChimeNote FALLING[] = { { 587, 110 }, { 392, 160 } };
     static const ChimeNote MARK[] = { { 587, 90 } };
-    static const struct { const ChimeNote* notes; int count; } SOUNDS[] = { { RISING, 2 }, { FALLING, 2 }, { MARK, 1 } };
-    static BYTE* wavs[3] = {};
+    static const ChimeNote BENCH_GO[] = { { 523, 90 }, { 523, 90 }, { 784, 180 } };     // ready, set, go
+    static const ChimeNote BENCH_DONE[] = { { 784, 110 }, { 659, 110 }, { 523, 200 } };
+    static const struct { const ChimeNote* notes; int count; } SOUNDS[] = { { RISING, 2 }, { FALLING, 2 }, { MARK, 1 }, { BENCH_GO, 3 }, { BENCH_DONE, 3 } };
+    static BYTE* wavs[5] = {};
     BYTE*& wav = wavs[which];
     if (!wav) wav = MakeChime(SOUNDS[which].notes, SOUNDS[which].count);
     if (wav) PlaySoundA((LPCSTR)wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
@@ -5897,6 +6084,35 @@ static DWORD WINAPI KeyThread(LPVOID)
             }
         }
         tWas = tDown;
+        // GLIDEPATH 0.6.2: the benchmark key starts and ends a timed run ([Benchmark] Key, Seconds)
+        {
+            static char benchKey[32] = "";
+            static bool benchRead = false, bWas = false, wasOn = false;
+            static DWORD autoAt = 0;
+            if (!benchRead)
+            {
+                benchRead = true;
+                GetPrivateProfileStringA("Benchmark", "Key", "F7", benchKey, sizeof(benchKey), g_files.iniPath);
+                int after = GetPrivateProfileIntA("Benchmark", "StartAfterSec", 0, g_files.iniPath);   // hidden, for testing
+                if (after > 0) autoAt = GetTickCount() + after * 1000;
+                Log("BENCHMARK: %s starts a run (%d s; [Benchmark] Key / Seconds)", benchKey[0] ? benchKey : "no key",
+                    GetPrivateProfileIntA("Benchmark", "Seconds", 60, g_files.iniPath));
+            }
+            WORD bk = KeyVk(benchKey);
+            bool bDown = bk && (GetAsyncKeyState(bk) & 0x8000) != 0;
+            bool autoNow = autoAt && (LONG)(GetTickCount() - autoAt) >= 0;
+            if (autoNow) autoAt = 0;
+            if ((bDown && !bWas && GameHasFocus()) || autoNow)
+            {
+                int r = PacingBenchToggle();
+                if (r == 1) PlayChime(CHIME_BENCH_START);
+            }
+            bWas = bDown;
+            int on, lim, saved; double sec;
+            PacingBenchState(&on, &sec, &lim, &saved);
+            if (wasOn && !on) PlayChime(saved ? CHIME_BENCH_DONE : CHIME_OFF);
+            wasOn = on != 0;
+        }
         bool down = vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
         if (down && !was && GameHasFocus())
         {
@@ -6273,7 +6489,9 @@ static DWORD WINAPI InitThread(LPVOID)
         Log("loaded as %s", self);
     }
     KeepOnCacheCores(g_files.iniPath);
+    bool prefetchHooks = false;
     // GLIDEPATH: loaded as version.dll (proxy.cpp); the Engine.ini step ran in DllMain
+    if (g_safeSummary[0]) Log("%s", g_safeSummary);
     Log("%s", g_ueSummary[0] ? g_ueSummary : "UE: (nothing done)");
     {   // GLIDEPATH: the pipeline recorder reads its file now, before the game's device exists
         char dir[MAX_PATH];
@@ -6288,6 +6506,10 @@ static DWORD WINAPI InitThread(LPVOID)
         OverlayInit(g_files.iniPath);
         PacingSetLog(Log);          // GLIDEPATH 0.6: timer resolution, session recorder
         PacingInit(g_files.iniPath, dir, g_cfg.timerRes, g_cfg.frameTimes);
+        PacingBenchInit(g_files.iniPath, dir, GetPrivateProfileIntA("Benchmark", "Seconds", 60, g_files.iniPath));
+        LatencyInit(g_files.iniPath, Log);   // GLIDEPATH 0.6.2: [FrameRate] LowLatency, a short frame queue
+        PrefetchSetLog(Log);        // GLIDEPATH 0.6.2: game files read ahead into Windows' cache
+        prefetchHooks = PrefetchInit(g_files.iniPath, dir);   // its hooks go in once MinHook is up, below
         UeConSetLog(Log);           // GLIDEPATH (experimental): console variables set after startup
         UeConInit(g_files.iniPath);
     }
@@ -6321,6 +6543,13 @@ static DWORD WINAPI InitThread(LPVOID)
     {
         HookExport("gdi32.dll", "D3DKMTWaitForSynchronizationObjectFromCpu", (void*)h_KmtWait,
                    (void**)&o_KmtWait, "residency wait (D3DKMTWaitForSynchronizationObjectFromCpu)");
+        HookExport("ntdll.dll", "NtTerminateProcess", (void*)h_NtTerminateProcess, (void**)&o_NtTerminateProcess,
+                   "process exit (NtTerminateProcess, for safe mode)");
+        if (prefetchHooks)   // GLIDEPATH 0.6.2: [Prefetch] notes what the game reads
+        {
+            HookExport("ntdll.dll", "NtReadFile", (void*)h_NtReadFile, (void**)&o_NtReadFile, "file reads (NtReadFile, for [Prefetch])");
+            HookExport("ntdll.dll", "NtClose", (void*)h_NtClose, (void**)&o_NtClose, "handle closes (NtClose, for [Prefetch])");
+        }
         {   // GLIDEPATH 0.4: [Input] Mode = record / replay (needs MinHook, so here)
             char dir[MAX_PATH];
             strncpy_s(dir, sizeof(dir), g_files.iniPath, _TRUNCATE);
@@ -6363,6 +6592,13 @@ static DWORD WINAPI InitThread(LPVOID)
             }
         }
         else WaitForD3D12();
+        // GLIDEPATH 0.6.2: Direct3D 11 games - frame timing, the cap, the stats panel (not the memory or shader fixes)
+        if (GetPrivateProfileIntA(INI_ADV, "Direct3D11", 1, g_files.iniPath))
+        {
+            HookExport("d3d11.dll", "D3D11CreateDevice", (void*)h_D3D11CreateDevice, (void**)&o_D3D11CreateDevice, "D3D11CreateDevice");
+            HookExport("d3d11.dll", "D3D11CreateDeviceAndSwapChain", (void*)h_D3D11CreateDeviceAndSwapChain,
+                       (void**)&o_D3D11CreateDeviceAndSwapChain, "D3D11CreateDeviceAndSwapChain");
+        }
         // GLIDEPATH: no NtReadFile hook - the read throttle targets Frostbite's archives
         if (!g_cfg.reflex)
         {
@@ -6419,7 +6655,28 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
                     FILE* f = NULL;
                     if (fopen_s(&f, ini, "wb") == 0 && f) { fputs(DEFAULT_INI, f); fclose(f); g_files.iniCreated = true; }
                 }
-                UeApplyEngineIni(ini, g_ueSummary, sizeof(g_ueSummary));
+                // GLIDEPATH 0.6.2: after crashes in a row, safe mode (safemode.cpp) decides what this launch reads
+                char dir[MAX_PATH], eff[MAX_PATH];
+                strcpy_s(dir, sizeof(dir), ini);
+                dir[slash + 1 - ini] = 0;
+                int level = SafeModeStart(dir, ini, eff, sizeof(eff), g_safeSummary, sizeof(g_safeSummary));
+                if (level >= 2)
+                {
+                    // out of the game's way: Glidepath's Engine.ini lines come out, nothing is hooked,
+                    // the winmm / version calls are only passed on (proxy.cpp)
+                    if (_stricmp(eff, ini)) UeApplyEngineIni(eff, g_ueSummary, sizeof(g_ueSummary));
+                    char log[MAX_PATH];
+                    _snprintf_s(log, sizeof(log), _TRUNCATE, "%sglidepath.log", dir);
+                    FILE* lf = NULL;
+                    if (fopen_s(&lf, log, "wb") == 0 && lf)
+                    {
+                        fprintf(lf, "Glidepath %s%s\r\n%s\r\n%s\r\n", MOD_VERSION, BUILD_KIND, g_safeSummary, g_ueSummary);
+                        fclose(lf);
+                    }
+                    return TRUE;
+                }
+                if (level == 1) strcpy_s(g_safeIni, sizeof(g_safeIni), eff);
+                UeApplyEngineIni(eff, g_ueSummary, sizeof(g_ueSummary));
             }
         }
         // vtable detours and resident threads: this module must never unload

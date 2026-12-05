@@ -148,6 +148,8 @@ public static class SessionService
             int sep = k.IndexOf(':');
             string name = sep > 0 ? $"{k[..sep]} › {k[(sep + 1)..]}" : k;
             var def = sep > 0 ? SettingCatalog.Find(k[..sep], k[(sep + 1)..]) : null;
+            // written out in one file and left at its default in the other: the same setting
+            if (def != null && string.Equals(va ?? def.Default, vb ?? def.Default, StringComparison.OrdinalIgnoreCase)) continue;
             if (def != null) name = def.Label;
             string Show(string? v)
             {

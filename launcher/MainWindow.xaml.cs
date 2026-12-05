@@ -338,6 +338,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         LoadSettings();
         RefreshSession();
         RefreshShaderTab();
+        RefreshSafeBanner();
+        _tunePreview = null;
+        RefreshBench();
         FillDetails();
 
         if (GamePage.Visibility != Visibility.Visible) GameTabs.SelectedIndex = 0;
@@ -350,15 +353,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         var list = new List<string>();
         if (!g.CanUseGlidepath)
-            list.Add($"This game uses {g.ApiText}, not DirectX 12. Glidepath only works in DirectX 12 games, so it won't do anything here.");
+            list.Add($"This game uses {g.ApiText}. Glidepath works in DirectX 11 and 12 games, so it won't do anything here.");
+        else if (g.Api == "D3D11")
+            list.Add("This game uses DirectX 11. Glidepath's stutter fixes are for DirectX 12, so here it gives the frame rate cap, frame times and benchmarks, the stats panel and the short frame queue.");
         else if (g.Api == "D3D11or12")
-            list.Add("This game can run in DirectX 11 or 12. Glidepath only works when the game runs in DirectX 12 (check the game's graphics settings or launch options).");
+            list.Add("This game can run in DirectX 11 or 12. Glidepath's stutter fixes work only when it runs in DirectX 12 (check the game's graphics settings or launch options); in DirectX 11 you get the frame rate cap, stats and benchmarks.");
         if (g.HasAntiCheat)
             list.Add($"This game uses {g.AntiCheat}. Anti-cheat may stop Glidepath from loading, and adding files to an online game can get your account banned. Only use it where the game allows mods, such as offline modes.");
         if (g.IsScanned && !g.ProxyImported)
             list.Add($"This game's program doesn't load winmm.dll or version.dll, the two names Glidepath can use. It may never start Glidepath. Check for a glidepath.log in the game folder after playing.");
         if (g.IsScanned && g.CanUseGlidepath && !g.HasProfile)
-            list.Add($"There's no ready-made setup for this game yet, so it gets the general {(g.Engine.StartsWith("UE") ? "Unreal Engine" : "DirectX 12")} setup. If it misbehaves, uninstall it from the ⋯ menu.");
+            list.Add($"There's no ready-made setup for this game yet, so it gets the general {(g.Engine.StartsWith("UE") ? "Unreal Engine " : g.Api == "D3D11" ? "" : "DirectX 12 ")}setup. If it misbehaves, uninstall it from the ⋯ menu.");
         list.AddRange(g.Conflicts);
         return list;
     }
@@ -1317,6 +1322,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (_prepareCts == null)
             TxtPrepare.Text = !tool ? "The shader preparer (glidepath-precompile.exe) isn't next to this app."
                 : !g.HasPipelinesFile ? "Play the game once with Glidepath installed first." : "";
+        RefreshRecipeCard();
     }
 
     // ------------------------------------------------------------------ graphics driver updated

@@ -33,6 +33,12 @@
 //      float ms; uint8 flags; uint8 reserved[3]
 //  flags: 1 traversal fix on, 2 the player pressed the marker key,
 //         4 a frame limit was active (MaxFps or AutoCap)
+//
+//  4. GLIDEPATH 0.6.2: benchmark runs ([Benchmark] Key, Seconds). The key
+//     starts a timed capture of the same frames into
+//     glidepath_benchmarks\<date-time>.frames (same format) with the settings
+//     beside it, and stops it after Seconds of play (or on the key again).
+//     Glidepath Manager compares up to three runs and tunes settings from them.
 // ============================================================================
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -135,12 +141,25 @@ static volatile LONG s_winN = 0;
 
 static SRWLOCK s_lock = SRWLOCK_INIT;   // frames can come from more than one present thread
 
+// benchmark runs: frames from s_benchTail on go to s_bench too (written on the key thread)
+static volatile LONG s_benchOn = 0;
+static FILE* s_bench = NULL;
+static LONG s_benchTail = 0;
+static bool s_benchSkipFirst = false;    // the frame in flight at the key press began before the run
+static double s_benchMs = 0;               // play time captured so far
+static int s_benchLimit = 60;              // seconds, 0 = until the key again
+static char s_benchDir[MAX_PATH] = "";
+static char s_benchPath[MAX_PATH] = "";
+static volatile LONG s_benchSavedTick = 0; // GetTickCount when the last run was saved, for the overlay
+static float* s_benchFt = NULL;            // the run's frame times, for the summary line
+static LONG s_benchN = 0, s_benchCap = 0;
+
 void PacingOnFrame(double ms, bool fixOn, bool limited)
 {
     AcquireSRWLockExclusive(&s_lock);
     LONG n = s_winN;
     if (n < WIN_MAX) { s_win[n] = (float)ms; s_winN = n + 1; }
-    if (s_record)
+    if (s_record || s_benchOn)
     {
         LONG i = s_head;
         FrameRec& r = s_ring[i & (RING - 1)];
@@ -179,6 +198,8 @@ void PacingWindowLows(char* out, size_t n)
     }
 }
 
+static void KeepNewest(const char* dir, int keep);
+static void KeepNewestIn(const char* dir, int keep) { KeepNewest(dir, keep); }
 static void KeepNewest(const char* dir, int keep)
 {
     // the folder's sessions by name (= by time); the oldest go, with their .ini
@@ -203,8 +224,10 @@ static void KeepNewest(const char* dir, int keep)
     }
 }
 
+static void BenchStop(bool atExit);
 static void PacingShutdown()
 {
+    if (s_bench) BenchStop(true);
     if (InterlockedExchange(&s_closed, 1)) return;
     s_record = false;
     if (!TryAcquireSRWLockExclusive(&s_fileLock)) return;
@@ -271,12 +294,129 @@ void PacingInit(const char* ini, const char* dir, int timerResolution, int frame
     s_record = true;                  // the folder, .frames and .ini copy are created on the key thread at the first frame
 }
 
+// ---------------------------------------------------------------- benchmark runs
+
+void PacingBenchInit(const char* ini, const char* dir, int seconds)
+{
+    _snprintf_s(s_benchDir, sizeof(s_benchDir), _TRUNCATE, "%sglidepath_benchmarks", dir);
+    if (!s_iniSrc[0]) strncpy_s(s_iniSrc, sizeof(s_iniSrc), ini ? ini : "", _TRUNCATE);
+    s_benchLimit = seconds < 0 ? 60 : seconds > 3600 ? 3600 : seconds;
+}
+
+static void WriteHeader(FILE* f)
+{
+    struct { char magic[4]; uint32_t version; uint64_t start; uint32_t flagsMeaning, r[3]; } hdr = {};
+    memcpy(hdr.magic, "GPFT", 4);
+    hdr.version = 1;
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    hdr.start = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    hdr.flagsMeaning = 1;
+    fwrite(&hdr, sizeof(hdr), 1, f);
+}
+
+static void KeepNewestIn(const char* dir, int keep);
+
+// The benchmark key: starts a run, or ends the one running. 1 = started, 0 = stopped, -1 = couldn't start.
+int PacingBenchToggle()
+{
+    if (s_bench) { BenchStop(false); return 0; }
+    if (!s_benchDir[0] || s_closed) return -1;
+    CreateDirectoryA(s_benchDir, NULL);
+    KeepNewestIn(s_benchDir, 29);   // plus this one = 30
+    SYSTEMTIME st; GetLocalTime(&st);
+    char base[MAX_PATH];
+    _snprintf_s(base, sizeof(base), _TRUNCATE, "%s\\%04d%02d%02d-%02d%02d%02d", s_benchDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    _snprintf_s(s_benchPath, sizeof(s_benchPath), _TRUNCATE, "%s.frames", base);
+    s_bench = _fsopen(s_benchPath, "wb", _SH_DENYWR);
+    if (!s_bench) { PLOG("BENCHMARK: can't write %s", s_benchPath); return -1; }
+    if (s_iniSrc[0])
+    {
+        char iniCopy[MAX_PATH];
+        _snprintf_s(iniCopy, sizeof(iniCopy), _TRUNCATE, "%s.ini", base);
+        CopyFileA(s_iniSrc, iniCopy, FALSE);
+    }
+    WriteHeader(s_bench);
+    s_benchMs = 0;
+    s_benchN = 0;
+    if (!s_benchFt) { s_benchCap = 1 << 20; s_benchFt = (float*)malloc(sizeof(float) * s_benchCap); }
+    s_benchTail = s_head;
+    s_benchSkipFirst = true;
+    InterlockedExchange(&s_benchOn, 1);
+    if (s_benchLimit) PLOG("BENCHMARK: run started - %d s of play, the key again ends it early", s_benchLimit);
+    else PLOG("BENCHMARK: run started - press the key again to end it");
+    return 1;
+}
+
+static void BenchWrite(LONG head)
+{
+    if (head - s_benchTail > RING) s_benchTail = head - RING;
+    while (s_benchTail != head && s_bench)
+    {
+        LONG i = s_benchTail & (RING - 1);
+        if (s_benchSkipFirst) { s_benchSkipFirst = false; ++s_benchTail; continue; }
+        fwrite(&s_ring[i], sizeof(FrameRec), 1, s_bench);
+        s_benchMs += s_ring[i].ms;
+        if (s_benchFt && s_benchN < s_benchCap) s_benchFt[s_benchN++] = s_ring[i].ms;
+        ++s_benchTail;
+        if (s_benchLimit && s_benchMs >= s_benchLimit * 1000.0) break;
+    }
+}
+
+static void BenchStop(bool atExit)
+{
+    if (!s_bench) return;
+    if (!atExit) BenchWrite(s_head);
+    InterlockedExchange(&s_benchOn, 0);
+    fclose(s_bench);
+    s_bench = NULL;
+    if (s_benchMs < 5000.0)
+    {
+        // a few seconds is a slip of the finger, not a run
+        DeleteFileA(s_benchPath);
+        char* dot = strrchr(s_benchPath, '.');
+        if (dot) { strcpy_s(dot, s_benchPath + sizeof(s_benchPath) - dot, ".ini"); DeleteFileA(s_benchPath); }
+        PLOG("BENCHMARK: run under 5 s - not kept");
+        return;
+    }
+    char lows[160] = "";
+    if (s_benchN >= 20)
+    {
+        LONG n = s_benchN, i99 = (LONG)(n * 0.99), i999 = (LONG)(n * 0.999);
+        if (i999 >= n) i999 = n - 1;
+        std::nth_element(s_benchFt, s_benchFt + i99, s_benchFt + n);
+        float p99 = s_benchFt[i99];
+        std::nth_element(s_benchFt + i99, s_benchFt + i999, s_benchFt + n);
+        float p999 = s_benchFt[i999];
+        _snprintf_s(lows, sizeof(lows), _TRUNCATE, " | average %.1f fps, 1%% low %.1f fps, 0.1%% low %.1f fps",
+                    n * 1000.0 / s_benchMs, 1000.0 / p99, 1000.0 / p999);
+    }
+    PLOG("BENCHMARK: run saved - %.0f s, %ld frames%s -> %s", s_benchMs / 1000.0, s_benchN, lows, s_benchPath);
+    InterlockedExchange(&s_benchSavedTick, (LONG)GetTickCount());
+}
+
+// for the overlay: running, seconds so far, the limit, and whether a run was saved in the last 6 s
+void PacingBenchState(int* on, double* sec, int* limit, int* justSaved)
+{
+    *on = s_benchOn ? 1 : 0;
+    *sec = s_benchMs / 1000.0;
+    *limit = s_benchLimit;
+    LONG t = s_benchSavedTick;
+    *justSaved = t && (GetTickCount() - (DWORD)t) < 6000 ? 1 : 0;
+}
+
 // On the key thread, every ~30 ms: writes the frames that came in, reads the refresh rate every 2 s.
 void PacingTick(bool autoCapWanted)
 {
     static DWORD lastPoll = 0;
     DWORD now = GetTickCount();
     if (now - lastPoll >= 2000 || !lastPoll) { lastPoll = now; PollRefresh(autoCapWanted); }
+
+    if (s_bench)
+    {
+        BenchWrite(s_head);
+        if (s_benchLimit && s_benchMs >= s_benchLimit * 1000.0) BenchStop(false);
+        else if (s_bench) fflush(s_bench);
+    }
 
     if (!s_record || s_closed) return;
     LONG head = s_head;

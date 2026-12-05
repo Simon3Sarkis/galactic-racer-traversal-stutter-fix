@@ -44,7 +44,7 @@ public static class SettingCatalog
         new(GPerf, "Performance and compatibility", "",
             "Frame rate limit, CPU core choice, NVIDIA Reflex and other mods."),
         new(GOverlay, "In-game stats", "",
-            "A panel in the game with GPU, video memory, CPU, RAM, frame rate, lows and the last stutter."),
+            "A panel in the game with GPU, video memory, CPU, RAM, frame rate, lows and the last stutter, and the benchmark key."),
         new(GTrouble, "Logging and troubleshooting", "",
             "What gets written to glidepath.log, and the keys you use in game."),
     };
@@ -209,6 +209,14 @@ public static class SettingCatalog
             "With this on, the game gets a 0.5 ms timer, also while its window is in the background. It only affects " +
             "the game, not the rest of Windows.",
             SettingKind.Toggle, "1"),
+        new(GPerf, "FrameRate", "LowLatency", "Short frame queue (lower latency)",
+            "When the graphics card is the slower side, the game prepares frames ahead and they wait in a queue: what you " +
+            "see is older than it needs to be, and frame times follow the queue's ups and downs.\n\n" +
+            "With this on, the game starts a frame only once the graphics card has finished the one before the last, " +
+            "using the card's own \"done\" signal (in DirectX 11 games, Windows' frame queue set to one frame). Input feels " +
+            "more direct; the average frame rate can drop a little.\n\nTurned off by itself when frame generation " +
+            "(DLSS FG, FSR 3 FG, OptiScaler) is loaded, which keeps its own queue. Read when the game starts.",
+            SettingKind.Toggle, "0", Experimental: true),
         new(GPerf, "Advanced", "CacheCores", "Keep the game on the V-Cache cores",
             "For AMD Ryzen X3D processors with two dies (such as the 7950X3D or 9950X3D). Keeps the game on the die " +
             "with the extra cache, which runs games faster.\n\nAMD's driver only does this for games it recognizes. " +
@@ -223,6 +231,16 @@ public static class SettingCatalog
             "anything.\n\nTurn it OFF if you use another mod installed as d3d12.dll (OptiScaler, RE4RS, SCSKiller and " +
             "similar): with it on, the game may not start.",
             SettingKind.Toggle, "1"),
+        new(GPerf, "Prefetch", "Prefetch", "Read game files ahead",
+            "Notes which parts of the game's files it reads while you play, and at the next launch reads them into " +
+            "Windows' file cache in the background (at low priority), so levels and streamed textures come from memory " +
+            "instead of the drive.\n\nHelps most on hard drives and SATA SSDs, and in games that stream a lot. Nothing is held " +
+            "in memory: Windows drops these first when it needs the room. Skipped on a launch with less than 4 GB of memory free. " +
+            "Read when the game starts.",
+            SettingKind.Toggle, "0", Experimental: true),
+        new(GPerf, "Prefetch", "MaxMB", "Most to read ahead",
+            "The most game data read ahead at launch. 0 = automatic: 40% of the free memory, at most 16 GB.",
+            SettingKind.Number, "0", Advanced: true, Min: 0, Max: 65536, Unit: "MB (0 = automatic)"),
         // ---------------- In-game stats (overlay.cpp) ----------------
         new(GOverlay, "Overlay", "Overlay", "In-game stats panel",
             "Draws a small panel in the game: GPU load, temperature and power (NVIDIA cards; other cards show the game's " +
@@ -249,6 +267,15 @@ public static class SettingCatalog
             Options: new[] { new SettingOption("Arial", "Arial"), new SettingOption("Segoe UI", "Segoe UI"), new SettingOption("Bahnschrift", "Bahnschrift"),
                              new SettingOption("Calibri", "Calibri"), new SettingOption("Verdana", "Verdana"), new SettingOption("Tahoma", "Tahoma"),
                              new SettingOption("Consolas", "Consolas") }),
+        new(GOverlay, "Benchmark", "Key", "Benchmark key",
+            "Press this key in the game to start a timed benchmark run; a chime plays when it starts and when it's saved. " +
+            "Play the same part of the game each time and compare up to three runs on the Benchmarks tab, or let Auto-tune " +
+            "find the settings that help. Read when the game starts.",
+            SettingKind.Choice, "F7", Options: Keys),
+        new(GOverlay, "Benchmark", "Seconds", "Benchmark length",
+            "How long a run lasts, in seconds of play. 0 = until you press the key again. A minute is a good length: long " +
+            "enough for the lows to settle, short enough to repeat the same stretch.",
+            SettingKind.Number, "60", Min: 0, Max: 3600, Unit: "seconds (0 = until the key)"),
         // ---------------- Logging and troubleshooting ----------------
         new(GTrouble, "Advanced", "Logging", "Log detail",
             "How much goes into glidepath.log, next to the game.\n\nNormal lists each stutter and its cause, plus a " +
@@ -272,6 +299,17 @@ public static class SettingCatalog
             "'Detailed' also asks Windows for the exact GPU command that failed; it can cost a little performance.",
             SettingKind.Choice, "1",
             Options: new[] { new SettingOption("0", "Off"), new SettingOption("1", "On"), new SettingOption("2", "Detailed") }),
+        new(GTrouble, "Advanced", "SafeMode", "Safe mode after crashes",
+            "After two crashed launches in a row, the next launches start with Glidepath's optional and experimental parts " +
+            "off (your settings stay as they are; a copy is used). If the game still crashes twice, Glidepath stays out of " +
+            "it entirely, which tells you whether the crashes are Glidepath's at all.\n\nThe game's page in this app says " +
+            "when it happens and lets you keep those parts off or go back to normal. Changing any setting ends it too.",
+            SettingKind.Toggle, "1"),
+        new(GTrouble, "Advanced", "Direct3D11", "Work in DirectX 11 games",
+            "In DirectX 11 games Glidepath gives the frame rate cap, frame times and benchmarks, the stats panel and the " +
+            "short frame queue. The stutter fixes (memory and shaders) are for DirectX 12 only. Off = Glidepath leaves " +
+            "DirectX 11 alone. Read when the game starts.",
+            SettingKind.Toggle, "1", Advanced: true),
     };
 
     public static SettingDef? Find(string section, string key) =>

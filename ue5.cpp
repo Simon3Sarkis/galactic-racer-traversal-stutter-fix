@@ -70,7 +70,9 @@ struct Setting { char key[160]; char val[160]; };
 void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
 {
     summary[0] = 0;
-    if (!GetPrivateProfileIntA("UE", "Enabled", 1, glideIni))
+    // GLIDEPATH 0.6.2: safe mode (safemode.cpp) takes Glidepath's block back out of Engine.ini
+    bool removeOnly = !GetPrivateProfileIntA("UE", "Enabled", 1, glideIni) && GetPrivateProfileIntA("UE", "RemoveBlock", 0, glideIni);
+    if (!GetPrivateProfileIntA("UE", "Enabled", 1, glideIni) && !removeOnly)
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: off ([UE] Enabled = 0)"); return; }
 
     char folder[128] = "";
@@ -98,7 +100,8 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
         while (i < nSet && _stricmp(set[i].key, s.key)) ++i;
         if (i < nSet) set[i] = s; else ++nSet;
     }
-    if (!nSet)
+    if (removeOnly) nSet = 0;
+    else if (!nSet)
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: [UE.SystemSettings] is empty - Engine.ini not written"); return; }
 
     // GLIDEPATH: a ConfigFolder starting with "." is relative to the exe's folder, for
@@ -156,12 +159,19 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
         else oldN = 0;
         fclose(f);
     }
+    if (removeOnly && (!old || !strstr(old, MARK)))
+    {
+        free(old);
+        _snprintf_s(summary, summaryN, _TRUNCATE, "UE: safe mode - no Glidepath lines in %s to take out", path);
+        return;
+    }
 
     FILE* o = NULL;
     if (fopen_s(&o, tmp, "wb") || !o)
     { free(old); _snprintf_s(summary, summaryN, _TRUNCATE, "UE: can't write %s", tmp); return; }
 
     auto writeBlock = [&]() {
+        if (!nSet) return;   // safe mode: the old block goes, nothing comes in its place
         fprintf(o, "%s\r\n", MARK);
         for (int i = 0; i < nSet; ++i) fprintf(o, "%s=%s\r\n", set[i].key, set[i].val);
         fprintf(o, "%s\r\n", MARK_END);
@@ -209,7 +219,7 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
             fprintf(o, "%s\r\n", t);
         }
     }
-    if (!wrote)
+    if (!wrote && nSet)
     {
         fprintf(o, "%s[SystemSettings]\r\n", oldN ? "\r\n" : "");
         writeBlock();
@@ -231,6 +241,11 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
     }
     if (ro) SetFileAttributesA(path, GetFileAttributesA(path) | FILE_ATTRIBUTE_READONLY);
 
+    if (removeOnly)
+    {
+        _snprintf_s(summary, summaryN, _TRUNCATE, "UE: safe mode - Glidepath's %d line%s taken out of %s", dropped, dropped == 1 ? "" : "s", path);
+        return;
+    }
     _snprintf_s(summary, summaryN, _TRUNCATE,
                 "UE: %d setting%s written to %s [SystemSettings]%s (%d of the game's own lines kept, %d replaced, %d old Glidepath lines removed)%s",
                 nSet, nSet == 1 ? "" : "s", path, oldN ? "" : " (new file)", kept, replaced, dropped, ro ? ", still read-only" : "");

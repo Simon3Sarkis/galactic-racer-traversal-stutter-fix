@@ -109,8 +109,8 @@ public class GameEntry : Observable
     public string HideMenuText => IsHidden ? "Show in library" : "Hide from library";
 
     public bool HasProfile => Spec != null;
-    /// <summary>Glidepath only works in DirectX 12; unknown counts as maybe.</summary>
-    public bool CanUseGlidepath => Api is "D3D12" or "D3D11or12" or "Unknown";
+    /// <summary>DirectX 12 gets everything, DirectX 11 (0.6.2) the cap, stats and benchmarks; unknown counts as maybe.</summary>
+    public bool CanUseGlidepath => Api is "D3D12" or "D3D11or12" or "D3D11" or "Unknown";
     public bool HasAntiCheat => AntiCheat.Length > 0;
     /// <summary>Known to run in DirectX 12 (the default library list); "Unknown" can still be installed from All games.</summary>
     public bool IsDx12 => Api is "D3D12" or "D3D11or12";
@@ -208,7 +208,7 @@ public class GameEntry : Observable
 
     public string RecipesText => HasRecipesInstalled ? "Installed"
         : HasRecipesAvailable ? "Available (installed with Glidepath)"
-        : "Not available for this game";
+        : "None yet (see Shader recipe below)";
 
     public string EngineText => Engine switch
     {

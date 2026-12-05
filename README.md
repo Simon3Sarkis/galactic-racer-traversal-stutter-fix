@@ -17,6 +17,10 @@ Glidepath reduces **stutter in DirectX 12 PC games**:
 - **Shader stutter** - hitches the first time something new appears on screen, while a
   shader is built.
 
+In **DirectX 11** games (since 0.6.2) it gives the frame rate cap, frame times and
+benchmarks, the in-game stats panel and the short frame queue; the stutter fixes are for
+DirectX 12 only.
+
 From now on this is the **one place for every game**. The per-game repositories stay up
 for their old downloads but won't get new releases.
 
@@ -27,7 +31,7 @@ The download comes with **Glidepath Manager**, a Windows app that does the setup
 - finds every installed game (Steam, Epic, GOG, Ubisoft, EA, Battle.net, Rockstar, Xbox,
   common game folders and folders you add), works out which ones run in DirectX 12, and
   shows them with their cover art;
-- warns before installing into a game that isn't DirectX 12 or uses anti-cheat;
+- warns before installing into a game that isn't DirectX 11 or 12 or uses anti-cheat;
 - installs, updates and uninstalls Glidepath in each game with one click;
 - shows every setting in plain words, with a **(!)** button that explains what it does,
   its default, and when a change takes effect;
@@ -64,6 +68,21 @@ The download comes with **Glidepath Manager**, a Windows app that does the setup
   frame-time graph, Glidepath's memory pool, shaders built while playing and the last
   stutter with its cause. Glidepath draws it itself, so it works where RivaTuner's
   overlay doesn't, and next to it when both are on;
+- **Benchmarks**: press **F7** in the game to record a timed run (60 s by default, with a
+  chime at the start and the end). The Benchmarks tab puts up to three runs side by side
+  in one chart (average, 1% low and 0.1% low per run, with the change against run 1),
+  the numbers, and the settings that differed between them;
+- **Auto-tune**: one run with your settings as they are, then the Manager changes one
+  setting per run (only ones that make sense for the game and the PC) and keeps it when
+  the 1% low rises at least 3% without the 0.1% low or the average dropping beyond
+  run-to-run noise. Stop at any point and keep what helped, or undo all of it;
+- **Safe mode**: after two crashed launches in a row, the game's page says so and the game
+  starts with Glidepath's optional and experimental parts off; two more and Glidepath
+  stays out of the game, which shows whether the crashes are Glidepath's at all. Keep
+  those parts off with one click, or try your normal settings again;
+- **Shader recipes** (Shaders tab): turns the shaders you've recorded by playing into a
+  recipe file that holds no shader code, so you can share it with other players of the
+  same game version; **Use a recipe file** puts one in place for a game;
 - notices a **graphics driver update** and offers to prepare shaders for every game that
   needs it, in one go;
 - **Export report**: a zip with the logs, settings and last session for a bug report,
@@ -134,20 +153,50 @@ it. Don't use mods in online modes that forbid them.
 - **Frame pacing**: a finer Windows timer (0.5 ms) so frame rate limits and waits are
   steadier, and an optional cap just under the screen's refresh rate (for example
   116 fps at 120 Hz), which keeps G-Sync / FreeSync in range without V-Sync's lag.
+- **Short frame queue** (`[FrameRate] LowLatency = 1`, off by default, experimental): right
+  after each Present, Glidepath signals a fence on the queue the game presents on and,
+  before the next frame starts, waits until the GPU has finished the frame before the
+  one just presented. One frame is drawn while the next is prepared, and no more, so
+  input is fresher when the GPU is the slower side. In DirectX 11 games it sets Windows'
+  own frame queue to one frame. Off by itself when frame generation is loaded.
 - **Frame times** of every session are recorded in `glidepath_sessions\` beside the DLL
   (8 bytes a frame; the last 20 sessions are kept) for the graph, lows and A/B compare.
+- **Benchmark runs** (`[Benchmark] Key = F7`, `Seconds = 60`): the key records a timed
+  run to `glidepath_benchmarks\` (the same format as the sessions, with the settings it
+  ran with; the last 30 are kept). The stats panel counts the run down.
+- **Read game files ahead** (`[Prefetch] Prefetch = 1`, off by default, experimental):
+  notes which 1 MB pieces of the game's big files it reads (`glidepath_reads.bin`) and at
+  the next launch reads them again at low I/O priority, so Windows already has them in
+  its file cache when the game asks. Nothing is held in memory (Windows drops the cache
+  first when it needs room); skipped when less than 4 GB is free, and files that changed
+  since (a game update) are left out.
+- **Shader recipes** (`glidepath_recipes.bin`, read with `[Shaders] Ahead = 1`): the
+  recorded pipelines with each shader's code replaced by its hash. Glidepath finds the
+  shaders in the game's own memory and builds the pipelines before the game asks. The
+  Manager makes one from your recording (the same as `tools/make_recipes.py`); it only
+  works for the game version it was made from.
+- **Safe mode** (`[Advanced] SafeMode = 1`): every launch is noted in
+  `glidepath_safemode.txt`. A launch that ends with a crash code, a GPU crash, or without
+  Glidepath seeing it end counts as a crash. Two in a row: the next launches read
+  `glidepath_safe.ini`, a copy of your settings with the optional parts off. Two more:
+  Glidepath only passes calls through. Changing `glidepath.ini` ends it.
+- **DirectX 11** (`[Advanced] Direct3D11 = 1`): when the game makes a Direct3D 11 device
+  and no Direct3D 12 one follows, Present is hooked through a probe swap chain on a small
+  device of Glidepath's own (the game's device isn't used for it). The stats panel is drawn
+  on the game's immediate context inside a context state of its own, so the game's state
+  is put aside and comes back untouched.
 - **Hitch recorder** (`[Diagnostics] HitchRecorder`, off by default): for every hitch,
   writes what the game's busiest threads were doing to `glidepath_hitches.txt`.
 - **In-game stats panel** (`[Overlay] Overlay = 1`, or 2 to start hidden; `Key`,
   `Position`, `Size`, `Font`): drawn by Glidepath on the game's own graphics queue right before
   each Present, with the GPU numbers from NVIDIA's driver (nvml) or Windows' GPU counters.
-  When another overlay takes Present's code over (RivaTuner does), the panel moves to the
-  swap chain's vtable and runs ahead of it.
+  When another overlay takes Present's code over (RivaTuner does), the panel, the frame
+  rate cap and the short frame queue move to the swap chain's vtable and run ahead of it.
 - Logs every hitch to `glidepath.log` with its likely cause; **F9** switches the memory
-  fix on and off while playing, **F8** marks a stutter in the log.
+  fix on and off while playing, **F8** marks a stutter in the log, **F7** starts a benchmark run.
 
 Nothing in the game's files is modified; the fix loads as a Windows DLL next to the game
-and hooks only Direct3D 12.
+and hooks only Direct3D 12 (and, for the frame rate features, Direct3D 11).
 
 ## Building
 
