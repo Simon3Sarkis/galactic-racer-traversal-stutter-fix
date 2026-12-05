@@ -143,7 +143,10 @@ static volatile LONG   s_guessActive = 0;          // workers currently building
 static volatile LONG   s_aheadCold = 0;            // 1 when build-ahead detects cold driver shader compiles (>=3 ms)
 static volatile LONG   s_aheadActive = 0;          // build-ahead workers currently inside BuildFromKey
 static volatile LONG   s_preCold = 0;              // 1 when preload detects cold driver shader compiles (>=3 ms)
+static volatile LONG   s_preColdRun = 0;           // consecutive >=10 ms cold preload compiles (empty driver cache)
+static volatile LONG   s_preColdWarned = 0;
 static volatile LONG   s_preActive = 0;            // preload workers currently inside BuildFromKey
+static volatile LONG   s_gameCompiling = 0;        // game threads currently inside synchronous driver PSO compile
 
 // ----------------------------------------------------------------------------
 // Hashing and byte helpers
@@ -620,10 +623,18 @@ static DWORD WINAPI PreloadWorker(LPVOID)
     for (;;)
     {
         if (s_preStop) break;
-        // When the driver shader cache is cold (e.g. after a driver update): run full
-        // threads during startup/title screen (before gameplay asks for 50+ PSOs), then
-        // cap to 2 threads during play so we don't peg the driver compiler lock.
-        while (s_preCold && s_asked >= 50 && s_preActive >= 2 && !s_preStop) Sleep(5);
+        // Never fight the game's own synchronous shader compiles for the driver compiler lock.
+        while (s_gameCompiling > 0 && !s_preStop) Sleep(5);
+        // When the driver shader cache is cold (e.g. after a driver update or cache clear):
+        // cap to 1 thread on sustained cold compiles (>=10 ms each) so the game stays playable,
+        // or 2 threads during mild cold compiles once gameplay is underway.
+        bool deepCold = s_preColdRun >= 10;
+        if (deepCold && s_asked >= 10 && !InterlockedExchange(&s_preColdWarned, 1))
+            PLOG("SHADERS: graphics driver cache is cold - throttling preload to 1 thread (run 'Prepare shaders now' in Glidepath Manager for instant startups)");
+        while (!s_preStop && (s_gameCompiling > 0 ||
+               (deepCold && s_asked >= 10 && s_preActive >= 1) ||
+               (s_preCold && s_asked >= 50 && s_preActive >= 2)))
+            Sleep(5);
         if (s_preStop) break;
         LONG i = InterlockedIncrement(&s_next) - 1;
         if (i >= (LONG)s_work.size()) break;
@@ -642,6 +653,9 @@ static DWORD WINAPI PreloadWorker(LPVOID)
         double bms = (bt1.QuadPart - bt0.QuadPart) * 1000.0 / s_freq;
         if (bms >= 3.0) InterlockedExchange(&s_preCold, 1);
         else if (bms < 1.0) InterlockedExchange(&s_preCold, 0);
+        if (bms >= 10.0) InterlockedIncrement(&s_preColdRun);
+        else if (bms < 2.0) InterlockedExchange(&s_preColdRun, 0);
+        if (s_preColdRun >= 10 && s_asked >= 10 && !s_preStop) Sleep(15);
         if (SUCCEEDED(hr) && pso) { Hold(key, pso, false); InterlockedIncrement(&s_preMade); InterlockedExchange(&s_failRun, 0); }
         else
         {
@@ -739,7 +753,8 @@ static DWORD WINAPI PreloadStart(LPVOID)
 //  must.
 extern "C" {
 extern const int VT_CreateCommandList, VT_L_Close, VT_L_Reset, VT_L_ClearState, VT_L_DrawInstanced,
-    VT_L_DrawIndexedInstanced, VT_L_SetPipelineState, VT_L_ExecuteIndirect, VT_L_DispatchMesh, VT_L_Dispatch;
+    VT_L_DrawIndexedInstanced, VT_L_SetPipelineState, VT_L_ExecuteIndirect, VT_L_DispatchMesh, VT_L_Dispatch,
+    VT_PL_StorePipeline;
 }
 bool GpPatchSlot(void** vt, int idx, void* detour, void** orig);   // glidepath.cpp
 
@@ -772,13 +787,16 @@ struct AsyncPso final : ID3D12PipelineState
     // what the game stores on it (kept here: the real one may not exist yet)
     SRWLOCK pdLock = SRWLOCK_INIT;
     struct PD { GUID g; std::vector<BYTE> data; IUnknown* unk; };
+    struct DeferredStore { ID3D12PipelineLibrary* lib; std::wstring name; };
     std::vector<PD> pd;
+    std::vector<DeferredStore> stores;
 
     ~AsyncPso()
     {
         if (real) real->Release();
         if (rs) rs->Release();
         for (auto& e : pd) if (e.unk) e.unk->Release();
+        for (auto& s : stores) if (s.lib) s.lib->Release();
         if (done) CloseHandle(done);
     }
     void FreeInputs()
@@ -798,6 +816,8 @@ struct AsyncPso final : ID3D12PipelineState
         if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
             riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12PipelineState))
         { *pp = static_cast<ID3D12PipelineState*>(this); AddRef(); return S_OK; }
+        // Forward extended / internal D3D12Core or wrapper-mod interfaces to the real pipeline
+        if (ID3D12PipelineState* r = Wait()) return r->QueryInterface(riid, pp);
         *pp = NULL; return E_NOINTERFACE;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&ref); }
@@ -855,8 +875,7 @@ struct AsyncPso final : ID3D12PipelineState
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT size, const void* data) override
     {
         HRESULT hr = Put(g, size, data, NULL);
-        if (g == WKPDID_D3DDebugObjectNameW || g == WKPDID_D3DDebugObjectName)
-            if (ID3D12PipelineState* r = (state == 1 ? real : NULL)) r->SetPrivateData(g, size, data);
+        if (ID3D12PipelineState* r = (state == 1 ? real : NULL)) r->SetPrivateData(g, size, data);
         return hr;
     }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* unk) override
@@ -884,6 +903,63 @@ struct AsyncPso final : ID3D12PipelineState
 };
 
 static bool IsProxy(const void* p) { return p && s_proxyVt && *(void* const*)p == s_proxyVt; }
+bool PsoIsProxy(const void* p) { return IsProxy(p); }
+ID3D12Pageable* PsoRealPageable(ID3D12Pageable* p)
+{
+    if (!IsProxy(p)) return p;
+    AsyncPso* a = static_cast<AsyncPso*>(static_cast<ID3D12PipelineState*>(p));
+    return a->state == 1 ? a->real : NULL;
+}
+typedef HRESULT (STDMETHODCALLTYPE* PFN_PLStore)(ID3D12PipelineLibrary*, LPCWSTR, ID3D12PipelineState*);
+struct PlibOrig { void* vt; PFN_PLStore Store; };
+static PlibOrig s_plOrig[4];
+static volatile LONG s_npl;
+static SRWLOCK s_plLock = SRWLOCK_INIT;
+static inline PFN_PLStore PLOrig(const ID3D12PipelineLibrary* l)
+{
+    void* vt = *(void* const*)l;
+    for (LONG i = 1; i < s_npl; ++i) if (s_plOrig[i].vt == vt) return s_plOrig[i].Store;
+    return s_plOrig[0].Store;
+}
+static HRESULT STDMETHODCALLTYPE h_PLStorePipeline(ID3D12PipelineLibrary* lib, LPCWSTR name, ID3D12PipelineState* pso)
+{
+    if (!IsProxy(pso)) return PLOrig(lib)(lib, name, pso);
+    AsyncPso* a = static_cast<AsyncPso*>(pso);
+    if (a->state == 1 && a->real) return PLOrig(lib)(lib, name, a->real);
+    if (a->state == 2) return S_OK;
+    ID3D12PipelineState* ready = NULL;
+    AcquireSRWLockExclusive(&a->pdLock);
+    if (a->state == 1 && a->real) ready = a->real;
+    else if (a->state == 0)
+    {
+        lib->AddRef();
+        a->stores.push_back({ lib, name ? name : L"" });
+    }
+    ReleaseSRWLockExclusive(&a->pdLock);
+    return ready ? PLOrig(lib)(lib, name, ready) : S_OK;
+}
+void PsoHookPipelineLibrary(void* libObj)
+{
+    if (!libObj || !s_async) return;
+    ID3D12PipelineLibrary* pl = NULL;
+    if (FAILED(((IUnknown*)libObj)->QueryInterface(IID_PPV_ARGS(&pl))) || !pl) return;
+    void** vt = *(void***)pl;
+    AcquireSRWLockExclusive(&s_plLock);
+    bool have = false;
+    for (LONG i = 0; i < s_npl; ++i) if (s_plOrig[i].vt == vt) { have = true; break; }
+    if (!have && s_npl < 4)
+    {
+        LONG idx = s_npl;
+        s_plOrig[idx].vt = vt;
+        s_plOrig[idx].Store = (PFN_PLStore)vt[VT_PL_StorePipeline];
+        InterlockedExchange(&s_npl, idx + 1);
+        void* orig = NULL;
+        if (GpPatchSlot(vt, VT_PL_StorePipeline, (void*)h_PLStorePipeline, &orig))
+            PLOG("SHADERS: hooked ID3D12PipelineLibrary::StorePipeline for stand-in safety");
+    }
+    ReleaseSRWLockExclusive(&s_plLock);
+    pl->Release();
+}
 // The real pipeline for anything the game hands to D3D12; NULL while a stand-in compiles (wait = false).
 static ID3D12PipelineState* RealOf(ID3D12PipelineState* p, bool wait)
 {
@@ -1052,19 +1128,29 @@ static DWORD WINAPI AsyncWorker(LPVOID)
         HRESULT hr = s_aOrig(s_dev, &sd, IID_PPV_ARGS(&real));
         if (SUCCEEDED(hr) && real)
         {
-            // the game's name (if it set one) goes on the real pipeline too
-            // GLIDEPATH 0.4.1: read the stand-in's own store, never a->GetPrivateData - that one
-            // now waits for the real pipeline, i.e. for this thread (every stand-in stayed
-            // "compiling" forever; Hellblade II, 2026-12-01)
-            std::vector<BYTE> nm;
+            // Copy all plain SetPrivateData entries (names and wrapper-mod custom GUIDs) onto real
+            // before exposing it. Read a->pd directly (never a->GetPrivateData, which waits).
+            std::vector<std::pair<GUID, std::vector<BYTE>>> pds;
             AcquireSRWLockShared(&a->pdLock);
             for (auto& e : a->pd)
-                if (e.g == WKPDID_D3DDebugObjectNameW && !e.unk) { nm = e.data; break; }
+                if (!e.unk && !e.data.empty()) pds.emplace_back(e.g, e.data);
             ReleaseSRWLockShared(&a->pdLock);
-            if (!nm.empty()) real->SetPrivateData(WKPDID_D3DDebugObjectNameW, (UINT)nm.size(), nm.data());
+            for (auto& e : pds) real->SetPrivateData(e.first, (UINT)e.second.size(), e.second.data());
             Hold(a->key, real, true);
             InterlockedExchangePointer((void* volatile*)&a->real, real);
             InterlockedExchange(&a->state, 1);
+            std::vector<AsyncPso::DeferredStore> stores;
+            AcquireSRWLockExclusive(&a->pdLock);
+            stores.swap(a->stores);
+            ReleaseSRWLockExclusive(&a->pdLock);
+            for (auto& st : stores)
+            {
+                if (st.lib)
+                {
+                    if (PFN_PLStore fn = PLOrig(st.lib)) fn(st.lib, st.name.c_str(), real);
+                    st.lib->Release();
+                }
+            }
             if (a->compute)
             {
                 LARGE_INTEGER t; QueryPerformanceCounter(&t);
@@ -1344,12 +1430,12 @@ static LONGLONG s_scoutT0;
 static double ScoutSecs() { LARGE_INTEGER n; QueryPerformanceCounter(&n); return (n.QuadPart - s_scoutT0) / (double)s_freq; }
 static void Hex(const char* d, char out[33]) { for (int i = 0; i < 16; ++i) sprintf_s(out + i * 2, 3, "%02x", (unsigned char)d[i]); }
 
-struct ScoutHit { BYTE digest[16]; UINT32 size; int type; const BYTE* p; };
+struct ScoutHit { BYTE digest[16]; UINT32 size; int type; const BYTE* p; const BYTE* lo; const BYTE* hi; UINT64 addr; };
 static const UINT32 CC_SHEX = 0x58454853, CC_SHDR = 0x52444853, CC_DXIL = 0x4C495844;
 // One region, read under SEH (the game may free it mid-scan). POD only in here.
 // "DXBC" is looked for 16 positions at a time (SSE2): a 13 GB game was 50 s a pass with
 // memchr on one thread, too slow to stay ahead of the game (Khazan, 2026-12-01).
-static inline bool ScoutCheck(const BYTE* q, const BYTE* end, ScoutHit* hits, int& got, int maxHits)
+static inline bool ScoutCheck(const BYTE* q, const BYTE* start, const BYTE* end, ScoutHit* hits, int& got, int maxHits)
 {
     if (q + 36 > end) return false;
     UINT32 one = *(const UINT32*)(q + 20), size = *(const UINT32*)(q + 24), chunks = *(const UINT32*)(q + 28);
@@ -1368,7 +1454,7 @@ static inline bool ScoutCheck(const BYTE* q, const BYTE* end, ScoutHit* hits, in
             if (cc == CC_SHEX || cc == CC_SHDR || cc == CC_DXIL) { UINT32 t = *(const UINT32*)(q + off + 8) >> 16; if (t <= 16) type = (int)t; break; }
         }
     if (got >= maxHits) return false;
-    memcpy(hits[got].digest, q + 4, 16); hits[got].size = size; hits[got].type = type; hits[got].p = q; ++got;
+    memcpy(hits[got].digest, q + 4, 16); hits[got].size = size; hits[got].type = type; hits[got].p = q; hits[got].lo = start; hits[got].hi = end; hits[got].addr = (UINT64)(UINT_PTR)q; ++got;
     return true;
 }
 static int ScoutRegion(const BYTE* p, SIZE_T n, ScoutHit* hits, int maxHits)
@@ -1388,11 +1474,11 @@ static int ScoutRegion(const BYTE* p, SIZE_T n, ScoutHit* hits, int maxHits)
             while (mask)
             {
                 unsigned long i; _BitScanForward(&i, mask); mask &= mask - 1;
-                ScoutCheck(q + i, end, hits, got, maxHits);
+                ScoutCheck(q + i, p, end, hits, got, maxHits);
             }
         }
         for (; q + 4 <= end; ++q)
-            if (q[0] == 0x44 && q[1] == 0x58 && q[2] == 0x42 && q[3] == 0x43) ScoutCheck(q, end, hits, got, maxHits);
+            if (q[0] == 0x44 && q[1] == 0x58 && q[2] == 0x42 && q[3] == 0x43) ScoutCheck(q, p, end, hits, got, maxHits);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
     return got;
@@ -1798,8 +1884,8 @@ static int AutoThreads(int share, int lo, int hi)
 
 static bool SafeCopy(BYTE* dst, const BYTE* src, size_t n)
 {
-    __try { memcpy(dst, src, n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), src, dst, n, &got) && got == n;
 }
 
 // A shader in memory that no recipe names. Its code is taken (as it is, or unpacked from the
@@ -1808,8 +1894,8 @@ static bool SafeCopy(BYTE* dst, const BYTE* src, size_t n)
 static void AheadGuess(const ScoutHit& h, const std::string& dg)
 {
     std::vector<BYTE> copy(h.size);
-    bool ok = h.type == 5 && SafeCopy(copy.data(), h.p, h.size) && memcmp(copy.data() + 4, h.digest, 16) == 0 &&
-              DxbcChecksumOk(copy.data(), copy.size());
+    bool ok = h.type == 5 && (size_t)(h.hi - h.p) >= h.size && SafeCopy(copy.data(), h.p, h.size) &&
+              memcmp(copy.data() + 4, h.digest, 16) == 0 && DxbcChecksumOk(copy.data(), copy.size());
     bool unpacked = false;
     // Compressed copies too - and not only the ones the scan couldn't type (99): a compute shader's code
     // chunk sits so near the start that LZ4 often leaves its tag in place, and the copy reads as type 5.
@@ -1817,18 +1903,23 @@ static void AheadGuess(const ScoutHit& h, const std::string& dg)
     // (Khazan, 2026-12-01: 32 late, stalls up to 830 ms).
     if (!ok)
     {
-        UINT64 id = (UINT64)(UINT_PTR)h.p ^ *(const UINT64*)h.digest;
+        UINT64 id = h.addr ^ *(const UINT64*)h.digest;
         AcquireSRWLockShared(&s_triedLock);
         bool tried = s_tried.count(id) != 0;
         ReleaseSRWLockShared(&s_triedLock);
         if (tried) return;
         std::vector<BYTE> work(4096 + h.size);
+        size_t maxBack = (size_t)(h.p - h.lo);
         for (int n = 0; n < 2 + 399 && !ok; ++n)     // the same starts as for a shader a recipe needs
         {
             int back = n == 0 ? 7 : n == 1 ? 17 : n;
             if (n >= 2 && (back == 7 || back == 17)) continue;
+            if ((size_t)back > maxBack) continue;    // never step before the mapped page run (avoids VEH crashes in mods like RE4RS)
+            const BYTE* start = h.p - back;
+            size_t avail = (size_t)(h.hi - start);
+            size_t wantIn = (size_t)h.size + (h.size >> 6) + back + 64;
             size_t lead = 0;
-            if (Lz4Extract(h.p - back, h.p, (size_t)h.size + (h.size >> 6) + back + 64, work.data(), work.size(), h.size, &lead) &&
+            if (Lz4Extract(start, h.p, wantIn < avail ? wantIn : avail, work.data(), work.size(), h.size, &lead) &&
                 memcmp(work.data() + lead + 4, h.digest, 16) == 0 && DxbcChecksumOk(work.data() + lead, h.size))
             {
                 memcpy(copy.data(), work.data() + lead, h.size);
@@ -1896,7 +1987,7 @@ static void AheadFound(const ScoutHit& h)
               (crc == s_aheadCrc.end() || Crc32(copy.data(), copy.size()) == crc->second);
     if (!ok && crc != s_aheadCrc.end())
     {   // or compressed, the engine's way: see Lz4Extract
-        UINT64 id = (UINT64)(UINT_PTR)h.p ^ *(const UINT64*)h.digest;
+        UINT64 id = h.addr ^ *(const UINT64*)h.digest;
         AcquireSRWLockShared(&s_triedLock);
         bool tried = s_tried.count(id) != 0;
         ReleaseSRWLockShared(&s_triedLock);
@@ -1906,12 +1997,17 @@ static void AheadFound(const ScoutHit& h)
         // Where the block starts isn't known: every start up to 400 bytes before the header is
         // tried, the two usual ones first (7 = an empty resource table, 17 = a one-entry one;
         // Khazan dump: 105 of 119). A wrong start nearly always stops within a few bytes.
+        size_t maxBack = (size_t)(h.p - h.lo);
         for (int n = 0; n < 2 + 399 && !ok; ++n)
         {
             int back = n == 0 ? 7 : n == 1 ? 17 : n;      // n = 2..400 are the starts 2..400 themselves
             if (n >= 2 && (back == 7 || back == 17)) continue;
+            if ((size_t)back > maxBack) continue;          // never step before the mapped page run
+            const BYTE* start = h.p - back;
+            size_t avail = (size_t)(h.hi - start);
+            size_t wantIn = (size_t)h.size + (h.size >> 6) + back + 64;
             size_t lead = 0;
-            if (Lz4Extract(h.p - back, h.p, (size_t)h.size + (h.size >> 6) + back + 64, work.data(), work.size(), h.size, &lead) &&
+            if (Lz4Extract(start, h.p, wantIn < avail ? wantIn : avail, work.data(), work.size(), h.size, &lead) &&
                 memcmp(work.data() + lead, "DXBC", 4) == 0 && memcmp(work.data() + lead + 4, h.digest, 16) == 0 &&
                 Crc32(work.data() + lead, h.size) == crc->second)
             {
@@ -2047,7 +2143,7 @@ static DWORD WINAPI AheadBuildWorker(LPVOID)
                     PLOG("AHEAD: too late for a guessed compute pipeline at %.1f s - the game had already made it", AheadSecs());
                 continue;
             }
-            while (s_aheadCold && s_asked >= 500 && s_aheadActive >= 4 && !s_aheadStop) Sleep(5);
+            while ((s_gameCompiling > 0 || (s_aheadCold && s_asked >= 500 && s_aheadActive >= 4)) && !s_aheadStop) Sleep(5);
             if (s_aheadStop) { if (takingGuess) InterlockedDecrement(&s_guessActive); break; }
             ID3D12PipelineState* gp = NULL; const char* gw = "";
             InterlockedIncrement(&s_aheadActive);
@@ -2102,7 +2198,7 @@ static DWORD WINAPI AheadBuildWorker(LPVOID)
                 PLOG("AHEAD: too late for a %s pipeline at %.1f s - the game had already made it", s_recipes[r].compute ? "compute" : "graphics", AheadSecs());
             continue;
         }
-        while (s_aheadCold && s_asked >= 500 && s_aheadActive >= 4 && !s_aheadStop) Sleep(5);
+        while ((s_gameCompiling > 0 || (s_aheadCold && s_asked >= 500 && s_aheadActive >= 4)) && !s_aheadStop) Sleep(5);
         if (s_aheadStop) break;
         ID3D12PipelineState* pso = NULL; const char* why = "";
         InterlockedIncrement(&s_aheadActive);
@@ -2156,16 +2252,35 @@ static volatile LONG64 s_scanRead;
 // still 8.4 s on eight - the question itself is serialized inside Windows.
 static DWORD WINAPI AheadScanWorker(LPVOID)
 {
+    const SIZE_T SLICE = 4u << 20, OVERLAP = 1u << 20;
     ScoutHit* hits = (ScoutHit*)VirtualAlloc(NULL, sizeof(ScoutHit) * 16384, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    BYTE* scratch = (BYTE*)VirtualAlloc(NULL, SLICE + OVERLAP, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    HANDLE me = GetCurrentProcess();
     SetThreadPriority(GetCurrentThread(), s_scanGentle ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
     for (;;)
     {
         LONG i = InterlockedIncrement(&s_scanNext) - 1;
-        if (i >= (LONG)s_scanChunks.size() || !hits) break;
-        int n = ScoutRegion(s_scanChunks[i].p, s_scanChunks[i].n, hits, 16384);
-        InterlockedAdd64(&s_scanRead, (LONG64)s_scanChunks[i].n);
-        for (int h = 0; h < n; ++h) AheadFound(hits[h]);
+        if (i >= (LONG)s_scanChunks.size() || !hits || !scratch) break;
+        const ScanChunk& sc = s_scanChunks[i];
+        // Copy via ReadProcessMemory into our own buffer so pages freed by the game mid-scan
+        // never raise a 0xc0000005 exception (which Vectored Exception Handlers in mods like RE4RS
+        // intercept before __try/__except and treat as a fatal crash).
+        for (SIZE_T off = 0; off < sc.n; off += SLICE)
+        {
+            SIZE_T want = (sc.n - off) > (SLICE + OVERLAP) ? (SLICE + OVERLAP) : (sc.n - off);
+            SIZE_T got = 0;
+            ReadProcessMemory(me, sc.p + off, scratch, want, &got);
+            if (got < 36) continue;
+            int n = ScoutRegion(scratch, got, hits, 16384);
+            InterlockedAdd64(&s_scanRead, (LONG64)got);
+            for (int h = 0; h < n; ++h)
+            {
+                hits[h].addr = (UINT64)(UINT_PTR)(sc.p + off + (hits[h].p - scratch));
+                AheadFound(hits[h]);
+            }
+        }
     }
+    if (scratch) VirtualFree(scratch, 0, MEM_RELEASE);
     if (hits) VirtualFree(hits, 0, MEM_RELEASE);
     InterlockedDecrement(&s_scanBusy);
     return 0;
@@ -2815,7 +2930,9 @@ HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC*
     }
     if (!stoodIn)
     {
+        InterlockedIncrement(&s_gameCompiling);
         hr = orig(d, desc, riid, pp);
+        InterlockedDecrement(&s_gameCompiling);
         InterlockedIncrement(&s_compiled);
         if (FAILED(hr) || !*pp) return hr;
         ID3D12PipelineState* pso = NULL;

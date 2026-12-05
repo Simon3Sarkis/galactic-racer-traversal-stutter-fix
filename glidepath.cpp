@@ -129,7 +129,7 @@ static char g_safeIni[MAX_PATH] = "";  // safe mode: the copy of glidepath.ini t
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.6.4";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.6.5";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -1236,6 +1236,9 @@ void    PsoDeviceReady(ID3D12Device* dev, PFN_CPS oCPS, PFN_CRS oCRS);
 void    PsoGameQueueReady();
 HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** pp, PFN_CPS orig);
 HRESULT PsoCreateRootSignature(ID3D12Device* d, UINT node, const void* blob, SIZE_T len, REFIID riid, void** pp, PFN_CRS orig);
+bool    PsoIsProxy(const void* p);
+ID3D12Pageable* PsoRealPageable(ID3D12Pageable* p);
+void    PsoHookPipelineLibrary(void* libObj);
 
 struct PsoAcc
 {
@@ -1357,6 +1360,7 @@ static HRESULT STDMETHODCALLTYPE h_CRS(ID3D12Device* d, UINT node, const void* b
 static HRESULT STDMETHODCALLTYPE h_CPL(ID3D12Device* d, const void* blob, SIZE_T size, REFIID riid, void** pp)
 {
     HRESULT hr = o_CPL(d, blob, size, riid, pp);
+    if (SUCCEEDED(hr) && pp && *pp) PsoHookPipelineLibrary(*pp);
     if (InterlockedIncrement(&g_pso.libraries) == 1)
         Log("PIPELINES: the game made a pipeline library (%llu KB from its cache, 0x%08lX) - pipelines loaded from it aren't timed",
             (unsigned long long)(size >> 10), (unsigned long)hr);
@@ -1486,7 +1490,7 @@ struct SubBlock
 // does, for most of its resources). Its blocks are made zero-filled and only hand out pages never
 // used before (SubBlock::bump), so every resource gets zeroed memory as it asked; a block that is
 // used up and empty goes back to Windows (SubGiveBack) and a fresh one is made ahead of need.
-enum PoolId { POOL_DEFAULT, POOL_UPLOAD, POOL_READBACK, POOL_ZEROED, POOL_ZUPLOAD, POOL_COUNT };
+enum PoolId { POOL_DEFAULT, POOL_UPLOAD, POOL_READBACK, POOL_ZEROED, POOL_ZEROED_SM, POOL_ZUPLOAD, POOL_ZREADBACK, POOL_COUNT };
 static bool SubIsZeroed(const SubPool* p);   // below, once g_sub exists
 // A block's pages its pool can still hand out: free ones, or for ZEROED only never-used ones.
 static UINT SubBlockAvail(const SubBlock* b);
@@ -1528,7 +1532,11 @@ struct SubState
     bool           heldLogged = false;                // "not growing" said once per stretch near the budget
 };
 static SubState g_sub;
-static bool SubIsZeroed(const SubPool* p) { return p == &g_sub.pools[POOL_ZEROED] || p == &g_sub.pools[POOL_ZUPLOAD]; }
+static bool SubIsZeroed(const SubPool* p)
+{
+    return p == &g_sub.pools[POOL_ZEROED] || p == &g_sub.pools[POOL_ZEROED_SM] ||
+           p == &g_sub.pools[POOL_ZUPLOAD] || p == &g_sub.pools[POOL_ZREADBACK];
+}
 static UINT SubBlockAvail(const SubBlock* b) { return SubIsZeroed(b->pool) ? b->pages - b->bump : b->freePages; }
 
 // {7B3E6A51-2C4D-4F88-9A1E-5D2B8C0F4E17}: our tracker's private-data key
@@ -1612,19 +1620,30 @@ static void SubSetupPools()
                         budget, blockMB, g_cfg.blockMB, prewarm, g_cfg.prewarmBlocks);
     }
     int zeroedBlockMB = blockMB < 32 ? blockMB : 32;
+    int zeroedSmBlockMB = zeroedBlockMB < 16 ? zeroedBlockMB : 16;
+    int zeroedTotalMB = g_cfg.subZeroed ? (totalMaxMB - defaultMaxMB) : 0;
+    int zeroedSmMaxMB = zeroedTotalMB ? (zeroedTotalMB / 4 < 64 ? 64 : zeroedTotalMB / 4) : 0;
+    if (zeroedSmMaxMB > zeroedTotalMB / 2) zeroedSmMaxMB = zeroedTotalMB / 2;
+    int zeroedLgMaxMB = zeroedTotalMB - zeroedSmMaxMB;
+    int zReadbackMaxMB = g_cfg.subZeroed ? (g_cfg.maxHostPoolMB / 2 < 128 ? 128 : g_cfg.maxHostPoolMB / 2) : 0;
     struct { const char* name; D3D12_HEAP_TYPE type; D3D12_HEAP_FLAGS flags; int blockMB, maxMB, prewarm; } def[POOL_COUNT] = {
-        { "DEFAULT",  D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        { "DEFAULT",   D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
           blockMB, defaultMaxMB, prewarm },
-        { "UPLOAD",   D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        { "UPLOAD",    D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.maxHostPoolMB, 1 },
-        { "READBACK", D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        { "READBACK",  D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.maxHostPoolMB, 1 },
-        // GLIDEPATH: zero-filled blocks (no CREATE_NOT_ZEROED); one third of total GPU cap; nothing unless [Fix] SuballocateZeroed
-        { "ZEROED",   D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_NONE,
-          zeroedBlockMB, g_cfg.subZeroed ? totalMaxMB - defaultMaxMB : 0, g_cfg.subZeroed ? 2 : 0 },
-        // GLIDEPATH: the same for zero-filled CPU-visible upload buffers (RE4 makes these mid-play)
-        { "ZUPLOAD",  D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        // GLIDEPATH: zero-filled GPU blocks split by size class so tiny persistent resources (<= 256 KB)
+        // never pin 32 MB streaming texture blocks and strand hundreds of MB of dead VRAM (RE4).
+        { "ZEROED",    D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_NONE,
+          zeroedBlockMB, zeroedLgMaxMB, g_cfg.subZeroed ? 2 : 0 },
+        { "ZEROED_SM", D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_NONE,
+          zeroedSmBlockMB, zeroedSmMaxMB, g_cfg.subZeroed ? 1 : 0 },
+        // GLIDEPATH: zero-filled CPU-visible upload and readback buffers (RE4 makes both mid-play)
+        { "ZUPLOAD",   D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.subZeroed ? g_cfg.maxHostPoolMB / 2 : 0, g_cfg.subZeroed ? 1 : 0 },
+        { "ZREADBACK", D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+          g_cfg.hostBlockMB, zReadbackMaxMB, g_cfg.subZeroed ? 1 : 0 },
     };
     for (int i = 0; i < POOL_COUNT; ++i)
     {
@@ -1652,12 +1671,15 @@ static double PoolMB(LONG64 pages) { return pages * (double)SUB_PAGE / 1048576.0
 static void SubSummary(char* out, size_t n)
 {
     int p = 0; out[0] = 0;
+    bool any = false;
     for (int i = 0; i < POOL_COUNT; ++i)
     {
         const SubPool& s = g_sub.pools[i];
+        if (!s.count && s.maxBlocks <= 0) continue;
         p += _snprintf_s(out + p, n - p, _TRUNCATE, "%s%s %ld x %llu MB, %.1f MB used",
-                         i ? " | " : "", s.name, s.count, s.blockBytes >> 20, PoolMB(s.totalPages - s.freePages));
+                         any ? " | " : "", s.name, s.count, s.blockBytes >> 20, PoolMB(s.totalPages - s.freePages));
         if (SubIsZeroed(&s) && s.count) p += _snprintf_s(out + p, n - p, _TRUNCATE, " (%.1f MB of it freed, not reusable yet)", PoolMB(g_subDead[i]));
+        any = true;
     }
     UINT64 gpu = 0;
     for (int i = 0; i < POOL_COUNT; ++i)
@@ -1841,7 +1863,8 @@ static bool SubAllocFrom(SubPool& p, UINT n, SubSlot& out, ID3D12Heap*& heap)
 static LONG64 SubTargetFreePages(const SubPool& p)
 {
     LONG64 one = (LONG64)(p.blockBytes / SUB_PAGE);
-    return (&p == &g_sub.pools[POOL_ZEROED]) ? one * 2 : one;
+    if (&p == &g_sub.pools[POOL_ZEROED]) return p.maxBlocks >= 16 ? one * 3 : one * 2;
+    return one;
 }
 
 static bool SubAlloc(SubPool& p, UINT64 bytes, SubSlot& out, ID3D12Heap*& heap)
@@ -2058,7 +2081,7 @@ static void SubGiveBack(SubPool& p)
     if (zeroed) InterlockedExchange64(&g_subDead[&p - g_sub.pools], SubDeadPages(p));
     ReleaseSRWLockExclusive(&g_sub.lock);
     LONG64 targetFree = SubTargetFreePages(p);
-    int keepEmpty = (&p == &g_sub.pools[POOL_ZEROED]) ? 2 : 1;
+    int keepEmpty = (&p == &g_sub.pools[POOL_ZEROED]) ? (p.maxBlocks >= 16 ? 3 : 2) : 1;
     if (host && pk / 2 > keepEmpty) keepEmpty = pk / 2;
     int idleGive = (emptyNow > keepEmpty) ? (idleOld < emptyNow - keepEmpty ? idleOld : emptyNow - keepEmpty) : 0;
     if (!off && !tight && !zeroed && !idleGive) return;
@@ -2392,8 +2415,9 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
     if (rt) hf = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;   // the DEFAULT pool: its content is discarded before use anyway
     if (cv && !rt) SKIP(SK_CLEAR);
     if (hp->CreationNodeMask > 1 || hp->VisibleNodeMask > 1) SKIP(SK_NODE);
-    // GLIDEPATH: a zero-filled request (no CREATE_NOT_ZEROED) goes to the ZEROED pool - fresh pages only
-    bool wantZero = hf == D3D12_HEAP_FLAG_NONE && (hp->Type == D3D12_HEAP_TYPE_DEFAULT || hp->Type == D3D12_HEAP_TYPE_UPLOAD) &&
+    // GLIDEPATH: a zero-filled request (no CREATE_NOT_ZEROED) goes to a ZEROED pool - fresh pages only
+    bool wantZero = hf == D3D12_HEAP_FLAG_NONE &&
+                    (hp->Type == D3D12_HEAP_TYPE_DEFAULT || hp->Type == D3D12_HEAP_TYPE_UPLOAD || hp->Type == D3D12_HEAP_TYPE_READBACK) &&
                     g_cfg.subZeroed;
     if (hf != D3D12_HEAP_FLAG_CREATE_NOT_ZEROED && !wantZero)
     {
@@ -2454,7 +2478,8 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
             }
             SKIP(SK_HOSTKIND);
         }
-        p = &g_sub.pools[hp->Type == D3D12_HEAP_TYPE_UPLOAD ? (wantZero ? POOL_ZUPLOAD : POOL_UPLOAD) : POOL_READBACK];
+        p = &g_sub.pools[hp->Type == D3D12_HEAP_TYPE_UPLOAD ? (wantZero ? POOL_ZUPLOAD : POOL_UPLOAD)
+                                                            : (wantZero ? POOL_ZREADBACK : POOL_READBACK)];
         break;
     }
     default:
@@ -2463,6 +2488,10 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
     if (p->maxBlocks <= 0) return NULL;
     D3D12_RESOURCE_ALLOCATION_INFO ai = d->GetResourceAllocationInfo(0, 1, rd);
     if (ai.SizeInBytes == UINT64_MAX || ai.SizeInBytes == 0) SKIP(SK_INFO);
+    // Route small zeroed GPU allocations (<= 256 KB) into dedicated 16 MB blocks so tiny persistent
+    // resources never pin 32 MB streaming texture blocks.
+    if (p == &g_sub.pools[POOL_ZEROED] && ai.SizeInBytes <= (256u << 10) && g_sub.pools[POOL_ZEROED_SM].maxBlocks > 0)
+        p = &g_sub.pools[POOL_ZEROED_SM];
     if (ai.SizeInBytes > p->maxResource || ai.Alignment > SUB_PAGE) SKIP(SK_TOOBIG);
     bytes = ai.SizeInBytes;
     return p;
@@ -2778,20 +2807,34 @@ static bool PtPooled(ID3D12Pageable* o)
 static ID3D12Pageable* const* PtResidency(UINT& n, ID3D12Pageable* const* objs, ID3D12Pageable**& keep)
 {
     keep = NULL;
-    if (!objs || !n || (!g_sub.made && !g_pt.v)) return objs;
-    UINT pooled = 0;
-    for (UINT i = 0; i < n; ++i) if (PtPooled(objs[i])) ++pooled;
-    if (!pooled) return objs;
-    if (g_pt.v) InterlockedAdd(&g_pt.residencyPooled, (LONG)pooled);
+    if (!objs || !n) return objs;
+    UINT pooled = 0, proxies = 0;
+    bool checkPooled = g_sub.made || g_pt.v;
+    for (UINT i = 0; i < n; ++i)
+    {
+        if (PsoIsProxy(objs[i])) ++proxies;
+        else if (checkPooled && PtPooled(objs[i])) ++pooled;
+    }
+    if (!pooled && !proxies) return objs;
+    if (pooled && g_pt.v) InterlockedAdd(&g_pt.residencyPooled, (LONG)pooled);
     // D3D12 forbids MakeResident / Evict / EnqueueMakeResident on placed resources, and Glidepath's
     // pool blocks are already resident. Always filter pooled resources out except in a PoolTest run
-    // that explicitly leaves skipResidency off.
-    if (g_pt.v && !g_pt.v->skipResidency) return objs;
-    InterlockedAdd(&g_sub.residencySkipped, (LONG)pooled);
+    // that explicitly leaves skipResidency off. Stand-in PSO proxies must ALWAYS be unwrapped/filtered.
+    bool filterPooled = pooled && !(g_pt.v && !g_pt.v->skipResidency);
+    if (!filterPooled && !proxies) return objs;
+    if (filterPooled) InterlockedAdd(&g_sub.residencySkipped, (LONG)pooled);
     if (!(keep = (ID3D12Pageable**)malloc(n * sizeof(*keep)))) return objs;
     UINT k = 0;
     for (UINT i = 0; i < n; ++i)
-        if (!PtPooled(objs[i])) keep[k++] = objs[i];
+    {
+        if (PsoIsProxy(objs[i]))
+        {
+            if (ID3D12Pageable* r = PsoRealPageable(objs[i])) keep[k++] = r;
+            continue;
+        }
+        if (filterPooled && PtPooled(objs[i])) continue;
+        keep[k++] = objs[i];
+    }
     n = k;
     return keep;
 }
@@ -2901,10 +2944,14 @@ static HRESULT SrpOrig(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs, con
 static HRESULT SrpBody(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs, const D3D12_RESIDENCY_PRIORITY* pr)
 {
     if (!objs || !pr || !n) return SrpOrig(d, n, objs, pr);
-    UINT pooled = 0;
-    for (UINT i = 0; i < n; ++i) if (PtPooled(objs[i])) ++pooled;
-    InterlockedAdd(&g_sub.prioOthers, (LONG)(n - pooled));
-    if (!pooled) return SrpOrig(d, n, objs, pr);
+    UINT pooled = 0, proxies = 0;
+    for (UINT i = 0; i < n; ++i)
+    {
+        if (PsoIsProxy(objs[i])) ++proxies;
+        else if (PtPooled(objs[i])) ++pooled;
+    }
+    InterlockedAdd(&g_sub.prioOthers, (LONG)(n - pooled - proxies));
+    if (!pooled && !proxies) return SrpOrig(d, n, objs, pr);
     ID3D12Pageable** keep = (ID3D12Pageable**)malloc(n * sizeof(*keep));
     D3D12_RESIDENCY_PRIORITY* keepPr = (D3D12_RESIDENCY_PRIORITY*)malloc(n * sizeof(*keepPr));
     ID3D12Pageable** heaps = (ID3D12Pageable**)malloc(n * sizeof(*heaps));
@@ -2917,6 +2964,11 @@ static HRESULT SrpBody(ID3D12Device* d, UINT n, ID3D12Pageable* const* objs, con
     UINT k = 0, h = 0;
     for (UINT i = 0; i < n; ++i)
     {
+        if (PsoIsProxy(objs[i]))
+        {
+            if (ID3D12Pageable* r = PsoRealPageable(objs[i])) { keep[k] = r; keepPr[k++] = pr[i]; }
+            continue;
+        }
         IUnknown* u = NULL;
         UINT size = sizeof(u);
         if (!objs[i] || FAILED(objs[i]->GetPrivateData(SUB_TRACKER_GUID, &size, &u)) || !u)

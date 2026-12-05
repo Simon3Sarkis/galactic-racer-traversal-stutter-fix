@@ -59,3 +59,5 @@ const int VT_L_SetPipelineState         = LIST(SetPipelineState);
 const int VT_L_ExecuteIndirect          = LIST(ExecuteIndirect);
 const int VT_L_DispatchMesh             = LIST(DispatchMesh);
 const int VT_L_Dispatch                 = LIST(Dispatch);
+#define PLIB(f) (int)(offsetof(ID3D12PipelineLibraryVtbl, f) / sizeof(void*))
+const int VT_PL_StorePipeline           = PLIB(StorePipeline);
