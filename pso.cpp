@@ -74,6 +74,7 @@ static bool AheadShaderBytes(const std::string& digest, Blob& out);   // GLIDEPA
 static bool AheadRsBytes(UINT64 h, Blob& out);
 static void AheadStatus();
 static void AheadServed(const std::string& key);
+static void AheadLearnCompute(const std::string& key, const BYTE* cs, size_t csLen, const std::string& dg);
 struct ScoutHit;
 static void AheadGuess(const ScoutHit& h, const std::string& dg);
 
@@ -84,6 +85,7 @@ static std::unordered_set<std::string> s_knownShader;        // digests in the f
 static std::unordered_set<UINT64>      s_knownRs;            // root signature hashes in the file
 static std::unordered_map<std::string, Blob> s_shaderBytes;  // for the preload (into s_fileBuf)
 static std::unordered_map<UINT64, Blob>      s_rsBytes;      // for the preload (into s_fileBuf)
+static std::unordered_map<UINT64, std::vector<BYTE>> s_liveRsBytes; // root signatures created in this session (for live AheadCompute)
 static std::unordered_map<UINT64, ID3D12RootSignature*> s_rsMade;   // preload's root signatures
 static std::vector<std::pair<UINT32, const std::string*>> s_work;   // (seconds, key) to preload
 static std::vector<BYTE> s_fileBuf;
@@ -107,9 +109,9 @@ static volatile LONG s_preTotal, s_preDone, s_preMade, s_preHad, s_preFailed;
 static volatile LONG s_preRunning, s_preStarted, s_preStop, s_failRun;
 static LONGLONG s_t0Pre;   // when the preload started (QPC)
 // GLIDEPATH 0.4: stand-in pipelines ([Shaders] Async; see below)
-static int  s_async = 0, s_asyncThreads = 4, s_asyncMaxQueue = 256, s_asyncCompute = 0;
+static int  s_async = 0, s_asyncThreads = 4, s_asyncAutoThreads = 0, s_asyncMaxQueue = 256, s_asyncCompute = 0;
 static PFN_CPS s_aOrig;   // the game's CreatePipelineState (unhooked)
-static volatile LONG s_aMade, s_aShared, s_aReady, s_aFailed, s_aWaits, s_aNoRoom, s_aBusy, s_aQueued; static volatile LONG s_aPrivate;   // 0.4.1: private data calls passed to the real pipeline
+static volatile LONG s_aMade, s_aShared, s_aReady, s_aFailed, s_aWaits, s_aNoRoom, s_aBusy, s_aQueued, s_aActive, s_aBoosted; static volatile LONG s_aPrivate;   // 0.4.1: private data calls passed to the real pipeline
 static volatile LONG64 s_aDrawsSkipped, s_aLatTotalUs, s_aDispatchSkipped;
 static volatile LONG s_aComputeMade;
 // GLIDEPATH 0.4: the indirect guard ([Shaders] AsyncComputeGuard). A skipped compute pass may
@@ -324,6 +326,12 @@ static ID3D12RootSignature* RootSigFor(UINT64 h)
         auto bt = s_rsBytes.find(h);
         if (bt != s_rsBytes.end() && bt->second.p && bt->second.n)
             rsCopy.assign(bt->second.p, bt->second.p + bt->second.n);
+        else
+        {
+            auto lt = s_liveRsBytes.find(h);
+            if (lt != s_liveRsBytes.end() && !lt->second.empty())
+                rsCopy = lt->second;
+        }
     }
     ReleaseSRWLockShared(&s_lock);
     if (rs) return rs;
@@ -593,8 +601,8 @@ static DWORD WINAPI WriterThread(LPVOID)
                  s_asked, s_served, s_compiled, s_recorded, s_notRecordable, held, pre);
             AheadStatus();
             if (s_async)
-                PLOG("SHADERS: stand-ins %ld (+%ld asked again while compiling) | ready %ld, failed %ld | ready after avg %.0f ms, longest %.0f ms | draws skipped %lld | compute %ld, dispatches skipped %lld, indirect held %lld | waited %ld (private data %ld) | no room %ld | made normally (busy) %ld",
-                     s_aMade, s_aShared, s_aReady, s_aFailed, s_aReady + s_aFailed ? s_aLatTotalUs / 1000.0 / (s_aReady + s_aFailed) : 0.0,
+                PLOG("SHADERS: stand-ins %ld (+%ld asked again while compiling, %ld boosted) | ready %ld, failed %ld | ready after avg %.0f ms, longest %.0f ms | draws skipped %lld | compute %ld, dispatches skipped %lld, indirect held %lld | waited %ld (private data %ld) | no room %ld | made normally (busy) %ld",
+                     s_aMade, s_aShared, s_aBoosted, s_aReady, s_aFailed, s_aReady + s_aFailed ? s_aLatTotalUs / 1000.0 / (s_aReady + s_aFailed) : 0.0,
                      s_aLatMaxUs / 1000.0, s_aDrawsSkipped, s_aComputeMade, s_aDispatchSkipped, s_aIndirectHeld, s_aWaits, s_aPrivate, s_aNoRoom, s_aBusy);
         }
     }
@@ -737,6 +745,7 @@ bool GpPatchSlot(void** vt, int idx, void* detour, void** orig);   // glidepath.
 
 
 struct AsyncPso;
+static void AsyncBoost(AsyncPso* a);
 static void* s_proxyVt;   // every stand-in's vtable: how one is told apart from a real pipeline
 static SRWLOCK s_aqLock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_aqCv = CONDITION_VARIABLE_INIT;
@@ -747,6 +756,7 @@ struct AsyncPso final : ID3D12PipelineState
 {
     volatile LONG ref = 1;
     volatile LONG state = 0;                     // 0 compiling, 1 ready, 2 failed
+    volatile LONG boosted = 0;                   // 1 once bumped to front of s_aq on first draw/wait
     ID3D12PipelineState* volatile real = NULL;
     HANDLE done = CreateEventA(NULL, TRUE, FALSE, NULL);
     std::string key;
@@ -779,7 +789,7 @@ struct AsyncPso final : ID3D12PipelineState
     }
     ID3D12PipelineState* Wait()
     {
-        if (state == 0) { InterlockedIncrement(&s_aWaits); WaitForSingleObject(done, INFINITE); }
+        if (state == 0) { AsyncBoost(this); InterlockedIncrement(&s_aWaits); WaitForSingleObject(done, INFINITE); }
         return real;
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override
@@ -891,7 +901,7 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
     a->stream.resize((a->size + 7) / 8 + 1);
     BYTE* w = (BYTE*)a->stream.data();
     memcpy(w, p, a->size);
-    bool hasInput = false, hasMesh = false, depthEnable = true;
+    bool hasInput = false, hasMesh = false, depthEnable = true, depthWrite = true;
     DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     for (size_t off = 0; off < a->size; )
     {
@@ -907,7 +917,11 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
         else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL ||
                  type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 ||
                  type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
-            depthEnable = (*(const BOOL*)in) != FALSE;
+        {
+            const D3D12_DEPTH_STENCIL_DESC* ds = (const D3D12_DEPTH_STENCIL_DESC*)in;
+            depthEnable = ds->DepthEnable != FALSE;
+            depthWrite = ds->DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+        }
         switch (si.kind)
         {
         case K_RAW: break;
@@ -968,13 +982,32 @@ static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
         }
         }
     }
-    // Never stand in for fullscreen / post-process / LUT / tonemapper / UI graphics passes:
+    // Never stand in for fullscreen / post-process / LUT / tonemapper / UI / deferred-light passes:
     // skipping a cached LUT or screen pass (e.g. UE5 CombineLUTs) turns the image purple or blank.
-    // Only 3D geometry passes (vertex input or mesh shader, with a depth buffer and depth testing on)
-    // are safe to hide briefly while compiling.
-    if (!a->compute && ((!hasInput && !hasMesh) || dsvFormat == DXGI_FORMAT_UNKNOWN || !depthEnable))
+    // Require a depth buffer + depth test AND either vertex input, mesh shader, or depth writing
+    // (catches vertex-pulling 3D geometry & shadow passes without touching LUTs/UI/deferred quads).
+    if (!a->compute && (dsvFormat == DXGI_FORMAT_UNKNOWN || !depthEnable || (!hasInput && !hasMesh && !depthWrite)))
         return false;
     return true;
+}
+
+// Bump a stand-in to the front of the compile queue the first time the game tries to draw or wait on it.
+static void AsyncBoost(AsyncPso* a)
+{
+    if (a->state != 0 || InterlockedExchange(&a->boosted, 1) != 0) return;
+    bool woke = false;
+    AcquireSRWLockExclusive(&s_aqLock);
+    for (auto it = s_aq.begin(); it != s_aq.end(); ++it)
+    {
+        if (*it == a)
+        {
+            if (it != s_aq.begin()) { s_aq.erase(it); s_aq.push_front(a); InterlockedIncrement(&s_aBoosted); }
+            woke = true;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_aqLock);
+    if (woke) WakeConditionVariable(&s_aqCv);
 }
 
 static DWORD WINAPI AsyncWorker(LPVOID)
@@ -984,13 +1017,35 @@ static DWORD WINAPI AsyncWorker(LPVOID)
     // starved Townfall's menu and level load on a cold first run (470-580 ms frames, a 4.2 s
     // load-in frame; 2026-11-30)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    const LONG playCap = s_asyncThreads > 6 ? 6 : s_asyncThreads;
     for (;;)
     {
         AcquireSRWLockExclusive(&s_aqLock);
-        while (s_aq.empty()) SleepConditionVariableSRW(&s_aqCv, &s_aqLock, INFINITE, 0);
+        for (;;)
+        {
+            if (s_aq.empty()) { SleepConditionVariableSRW(&s_aqCv, &s_aqLock, INFINITE, 0); continue; }
+            // During steady gameplay, cap concurrent non-urgent driver compiles to playCap so
+            // background bursts don't contend for CPU/L3/driver locks; urgent (boosted) on-screen
+            // stand-ins and large loading bursts use all threads immediately.
+            if (s_asyncAutoThreads && s_asked >= 300 && s_aQueued < 64 && s_aActive >= playCap && !s_aq.front()->boosted)
+            {
+                SleepConditionVariableSRW(&s_aqCv, &s_aqLock, 15, 0);
+                continue;
+            }
+            break;
+        }
         AsyncPso* a = s_aq.front(); s_aq.pop_front();
+        InterlockedIncrement(&s_aActive);
         ReleaseSRWLockExclusive(&s_aqLock);
-        struct Dec { ~Dec() { InterlockedDecrement(&s_aQueued); } } dec;   // queued = waiting or compiling
+        struct Dec
+        {
+            ~Dec()
+            {
+                InterlockedDecrement(&s_aActive);
+                InterlockedDecrement(&s_aQueued);
+                if (s_aQueued > 0) WakeConditionVariable(&s_aqCv);
+            }
+        } dec;   // queued = waiting or compiling
 
         D3D12_PIPELINE_STATE_STREAM_DESC sd = { a->size, a->stream.data() };
         ID3D12PipelineState* real = NULL;
@@ -1042,27 +1097,44 @@ static DWORD WINAPI AsyncWorker(LPVOID)
 
 // Command lists skipping draws: their pipeline is a stand-in still compiling. Each list
 // is recorded by one thread at a time, so only that thread adds or removes its entry.
-static const int SKIP_SLOTS = 256;
-static void* volatile s_skip[SKIP_SLOTS];
-static volatile LONG s_skipN;
+// 64 cache-line-sized buckets of 8 pointers (512 slots) + 64-slot overflow: lock-free O(1) lookup.
+static const int SKIP_BUCKETS = 64, SKIP_PER_BUCKET = 8, SKIP_OVERFLOW = 64;
+static alignas(64) void* volatile s_skip[SKIP_BUCKETS][SKIP_PER_BUCKET];
+static void* volatile s_skipOv[SKIP_OVERFLOW];
+static volatile LONG s_skipN, s_skipOvN;
+static inline size_t SkipBucket(const void* l)
+{
+    return (size_t)((((uintptr_t)l >> 4) * 11400714819323198485ull) >> 58) & (SKIP_BUCKETS - 1);
+}
 static bool SkipHas(const void* l)
 {
-    for (int i = 0; i < SKIP_SLOTS; ++i) if (s_skip[i] == l) return true;
+    void* volatile* b = s_skip[SkipBucket(l)];
+    for (int i = 0; i < SKIP_PER_BUCKET; ++i) if (b[i] == l) return true;
+    if (s_skipOvN)
+        for (int i = 0; i < SKIP_OVERFLOW; ++i) if (s_skipOv[i] == l) return true;
     return false;
 }
 static bool SkipSet(void* l)
 {
     if (SkipHas(l)) return true;
-    for (int i = 0; i < SKIP_SLOTS; ++i)
-        if (!s_skip[i] && InterlockedCompareExchangePointer(&s_skip[i], l, NULL) == NULL) { InterlockedIncrement(&s_skipN); return true; }
+    void* volatile* b = s_skip[SkipBucket(l)];
+    for (int i = 0; i < SKIP_PER_BUCKET; ++i)
+        if (!b[i] && InterlockedCompareExchangePointer(&b[i], l, NULL) == NULL) { InterlockedIncrement(&s_skipN); return true; }
+    for (int i = 0; i < SKIP_OVERFLOW; ++i)
+        if (!s_skipOv[i] && InterlockedCompareExchangePointer(&s_skipOv[i], l, NULL) == NULL)
+        { InterlockedIncrement(&s_skipOvN); InterlockedIncrement(&s_skipN); return true; }
     InterlockedIncrement(&s_aNoRoom);
     return false;
 }
 static void SkipClear(const void* l)
 {
     if (!s_skipN) return;
-    for (int i = 0; i < SKIP_SLOTS; ++i)
-        if (s_skip[i] == l) { InterlockedExchangePointer(&s_skip[i], NULL); InterlockedDecrement(&s_skipN); return; }
+    void* volatile* b = s_skip[SkipBucket(l)];
+    for (int i = 0; i < SKIP_PER_BUCKET; ++i)
+        if (b[i] == l) { InterlockedExchangePointer(&b[i], NULL); InterlockedDecrement(&s_skipN); return; }
+    if (s_skipOvN)
+        for (int i = 0; i < SKIP_OVERFLOW; ++i)
+            if (s_skipOv[i] == l) { InterlockedExchangePointer(&s_skipOv[i], NULL); InterlockedDecrement(&s_skipOvN); InterlockedDecrement(&s_skipN); return; }
 }
 static inline bool Skipping(const void* l) { return s_skipN && SkipHas(l); }
 
@@ -1104,6 +1176,7 @@ static ID3D12PipelineState* Settle(CL* l, ID3D12PipelineState* p, bool* skip)
     ID3D12PipelineState* r = RealOf(p, false);
     if (r) { SkipClear(l); return r; }
     if (a->state == 2) { SkipSet(l); *skip = true; return NULL; }   // never compiled: what it draws stays hidden
+    AsyncBoost(a);
     if (SkipSet(l)) { *skip = true; return NULL; }
     r = RealOf(p, true);
     SkipClear(l);
@@ -1168,7 +1241,26 @@ static void STDMETHODCALLTYPE h_LMesh(CL* l, UINT x, UINT y, UINT z)
 static HRESULT STDMETHODCALLTYPE h_CCL(ID3D12Device* d, UINT mask, D3D12_COMMAND_LIST_TYPE t, ID3D12CommandAllocator* al,
                                       ID3D12PipelineState* p, REFIID riid, void** pp)
 {
-    return o_CCL(d, mask, t, al, RealOf(p, true), riid, pp);
+    if (!IsProxy(p)) return o_CCL(d, mask, t, al, p, riid, pp);
+    AsyncPso* a = static_cast<AsyncPso*>(p);
+    ID3D12PipelineState* r = RealOf(p, false);
+    if (r) return o_CCL(d, mask, t, al, r, riid, pp);
+    if (a->state == 0) AsyncBoost(a);
+    HRESULT hr = o_CCL(d, mask, t, al, NULL, riid, pp);
+    if (SUCCEEDED(hr) && pp && *pp)
+    {
+        CL* cl = NULL;
+        if (SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&cl))) && cl)
+        {
+            if (!SkipSet(cl) && a->state != 2)
+            {
+                r = RealOf(p, true);
+                if (r) LO(cl).SetPSO(cl, r);
+            }
+            cl->Release();
+        }
+    }
+    return hr;
 }
 
 // Hooks every command list vtable the device hands out (direct, bundle, compute).
@@ -1429,7 +1521,14 @@ static int s_aheadDump; static char s_aheadDumpPath[MAX_PATH];
 // recipe names gets its pipeline built ahead the same way; a wrong guess is a pipeline
 // the game never asks for.
 static int s_aheadCompute = 1;
-static UINT64 s_layoutRs[65]; static bool s_layoutHave[65];
+static int s_aheadWant = 0;               // [Shaders] Ahead = 1 (even without a recipe file)
+static int s_aheadLiveOnly = 0;           // 1 when running live recipe-less compute build-ahead
+static volatile LONG s_liveStarted = 0;
+struct ComputeLayout { std::string prefix; std::string suffix; int hits = 0; bool conflict = false; bool locked = false; };
+static ComputeLayout s_layouts[65];
+static bool s_layoutHave[65];
+static int s_liveLayouts = 0, s_liveConfirmed = 0, s_liveConflicts = 0, s_liveTotalHits = 0;
+static std::unordered_set<std::string> s_liveLearnSeen;  // CS digests already used for layout learning (s_aheadLock)
 static std::unordered_set<std::string> s_guessSeen;      // digests looked at already (s_aheadLock)
 static std::unordered_set<std::string> s_guessKeys;      // pipeline keys built by guess (s_aheadLock)
 static volatile LONG s_guessShaders, s_guessBuilt, s_guessHad, s_guessFailed, s_guessUsed, s_guessNoLayout, s_guessUnpacked;
@@ -1602,6 +1701,7 @@ static bool DxbcChecksumOk(const BYTE* code, size_t size)
 // at the start of the code are read. -1 if the code can't be followed.
 static int ShaderStageAndCbs(const BYTE* code, size_t size, int* cbs)
 {
+    if (!code || size < 32 || memcmp(code, "DXBC", 4) != 0) return -1;
     UINT32 chunks = *(const UINT32*)(code + 28);
     for (UINT32 c = 0; c < chunks && 32 + c * 4 + 4 <= size; ++c)
     {
@@ -1758,12 +1858,11 @@ static void AheadGuess(const ScoutHit& h, const std::string& dg)
         if (cbs < 0 || cbs > 64 || !s_layoutHave[cbs]) InterlockedIncrement(&s_guessNoLayout);
         else if (s_recipes.size() < s_recipes.capacity() && !s_aheadShader.count(dg))
         {
-            // the key, as MakeKey writes it: each part is type, payload length, payload
+            // Rebuild the exact key shape (prefix + CS + suffix) observed for this engine & cb count
             Recipe r; r.missing = 0; r.seconds = 0; r.compute = true; r.guess = true;
-            UINT32 one = 1;
-            Put32(r.key, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK); Put32(r.key, 4); r.key.append((const char*)&one, 4);
-            Put32(r.key, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE); Put32(r.key, 8); Put64(r.key, s_layoutRs[cbs]);
+            r.key = s_layouts[cbs].prefix;
             Put32(r.key, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS); Put32(r.key, 20); r.key.append(dg); Put32(r.key, h.size);
+            r.key += s_layouts[cbs].suffix;
             s_guessKeys.insert(r.key);
             s_aheadShader.emplace(dg, std::move(copy));
             idx = (int)s_recipes.size();
@@ -2094,7 +2193,7 @@ static DWORD WINAPI AheadScanThread(LPVOID)
         if (s_aheadStop) break;
         size_t total = s_aheadSize.size();
         static bool complete = false;
-        if ((size_t)s_aheadFound >= total && !complete)
+        if (total > 0 && (size_t)s_aheadFound >= total && !complete)
         {
             complete = true;
             PLOG("AHEAD: every shader the recipes name has been found (%ld) - %s | %ld pipelines built ahead, %ld the game had first, %ld failed",
@@ -2104,14 +2203,14 @@ static DWORD WINAPI AheadScanThread(LPVOID)
         }
         bool mostlyDone = total > 0 && (size_t)s_aheadFound * 100 >= total * 98;
         // Gentle once nearly all recipes' shaders are found or nothing new turned up for a few passes.
-        bool quiet = (complete || mostlyDone || idle >= 6) && AheadSecs() > activeUntil;
+        bool quiet = (s_aheadLiveOnly ? (idle >= 2) : (complete || mostlyDone || idle >= 6)) && AheadSecs() > activeUntil;
         if (quiet)
         {
             PROCESS_MEMORY_COUNTERS_EX pm = { sizeof(pm) };
             if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof(pm)))
                 if (pm.PrivateUsage > peakPriv) peakPriv = pm.PrivateUsage;
-            // Wait 30 s when >=98% found, else 15 s, waking for a gentle pass only on a real 256+ MB new-area jump
-            int steps = (complete || mostlyDone) ? 60 : 30;
+            // Wait 30 s when >=98% found (or live-compute-only), else 15 s, waking for a gentle pass only on a real 256+ MB new-area jump
+            int steps = (complete || mostlyDone || s_aheadLiveOnly) ? 60 : 30;
             for (int w = 0; w < steps && !s_aheadStop; ++w)
             {
                 Sleep(500);
@@ -2193,15 +2292,22 @@ static DWORD WINAPI AheadScanThread(LPVOID)
         double ms = (b.QuadPart - a.QuadPart) * 1000.0 / s_freq, listMs = (q.QuadPart - a.QuadPart) * 1000.0 / s_freq;
         LONG pass = InterlockedIncrement(&s_aheadPasses);
         InterlockedAdd64(&s_aheadScannedMB, (LONG64)(s_scanRead >> 20));
-        if (pass <= 3 || s_aheadFound != lastFound || pass % 40 == 0)
+        if (s_aheadLiveOnly)
+        {
+            if (pass <= 3 || s_guessShaders != lastGuess || pass % 40 == 0)
+                PLOG("AHEAD (live compute): scan %ld at %.1f s - %.0f MB read in %.0f ms (%.0f ms listing) | compute shaders found %ld (%ld unpacked), built %ld, game had first %ld, used %ld",
+                     pass, AheadSecs(), s_scanRead / 1048576.0, ms, listMs, s_guessShaders, s_guessUnpacked, s_guessBuilt, s_guessHad, s_guessUsed);
+        }
+        else if (pass <= 3 || s_aheadFound != lastFound || pass % 40 == 0)
             PLOG("AHEAD: scan %ld at %.1f s - %.0f MB private memory in use (of %.0f MB in use in all) read in %.0f ms (%.0f ms listing it) | shaders found %ld of %zu | recipes ready %ld of %zu, built %ld, the game had first %ld, unpacked %ld, bad copies %ld",
                  pass, AheadSecs(), s_scanRead / 1048576.0, inUse / 1048576.0, ms, listMs, s_aheadFound, total, s_aheadReady, s_recipes.size(), s_aheadBuilt, s_aheadHad, s_aheadUnpacked, s_aheadBad);
-        LONG deltaFound = lastFound >= 0 ? (s_aheadFound - lastFound) : 0;
+        LONG deltaFound = s_aheadLiveOnly ? (lastGuess >= 0 ? (s_guessShaders - lastGuess) : 0)
+                                          : (lastFound >= 0 ? (s_aheadFound - lastFound) : 0);
         idle = deltaFound == 0 ? idle + 1 : 0;
         lastFound = s_aheadFound;
         LONG64 mb = (LONG64)(s_scanRead >> 20);
         // Only extend fast scanning when a meaningful batch (>=10 shaders) is still loading in
-        if ((s_guessShaders != lastGuess && !mostlyDone) || lastMB < 0 || deltaFound >= 10) activeUntil = AheadSecs() + 3;
+        if ((!s_aheadLiveOnly && s_guessShaders != lastGuess && !mostlyDone) || lastMB < 0 || deltaFound >= 10) activeUntil = AheadSecs() + 3;
         lastGuess = s_guessShaders; lastMB = mb;
         {
             PROCESS_MEMORY_COUNTERS_EX pm = { sizeof(pm) };
@@ -2227,6 +2333,13 @@ static void AheadServed(const std::string& key)
 static void AheadStatus()
 {
     if (!s_ahead) return;
+    if (s_aheadLiveOnly)
+    {
+        PLOG("AHEAD (live compute): %ld shaders found (%ld unpacked) | %d layouts learned | built %ld, game had first %ld, failed %ld, no layout %ld | used %ld | %ld scans (%s)",
+             s_guessShaders, s_guessUnpacked, s_liveLayouts, s_guessBuilt, s_guessHad, s_guessFailed, s_guessNoLayout, s_guessUsed, s_aheadPasses,
+             s_aheadScanning ? "still scanning" : "scan finished");
+        return;
+    }
     PLOG("AHEAD: shaders found in memory %ld of %zu (%ld unpacked from compressed copies) | recipes ready %ld | built ahead %ld, the game had first %ld, failed %ld | %ld scans (%s)",
          s_aheadFound, s_aheadSize.size(), s_aheadUnpacked, s_aheadReady, s_aheadBuilt, s_aheadHad, s_aheadFailed, s_aheadPasses,
          s_aheadScanning ? "still scanning" : "scan finished");
@@ -2235,21 +2348,136 @@ static void AheadStatus()
              s_guessShaders, s_guessUnpacked, s_guessBuilt, s_guessHad, s_guessFailed, s_guessNoLayout, s_guessUsed);
 }
 
+// Lazily start live recipe-less compute build-ahead once the game has confirmed a consistent
+// constant-buffer-count -> root-signature layout at runtime.
+static void AheadStartLive()
+{
+    if (InterlockedExchange(&s_liveStarted, 1) != 0) return;
+    int layouts = 0;
+    AcquireSRWLockExclusive(&s_aheadLock);
+    if (s_ahead || s_aheadStop) { ReleaseSRWLockExclusive(&s_aheadLock); return; }
+    s_recipes.reserve(GUESS_MAX);
+    layouts = s_liveLayouts;
+    s_aheadLiveOnly = 1;
+    s_ahead = 1;
+    InterlockedExchange(&s_aheadScanning, 1);
+    { LARGE_INTEGER n; QueryPerformanceCounter(&n); s_aheadT0 = n.QuadPart; }
+    ReleaseSRWLockExclusive(&s_aheadLock);
+    int buildThreads = AutoThreads(4, 2, 4);   // guesses are capped at 4 concurrent workers
+    int scanThreads = s_aheadScanThreads > 0 ? s_aheadScanThreads : AutoThreads(4, 4, 4);
+    if (scanThreads > 4) scanThreads = 4;
+    s_aheadScanThreads = scanThreads;
+    PLOG("AHEAD (live compute): started without a recipe file (%d layouts learned) - %d build threads, %d scan threads",
+         layouts, buildThreads, scanThreads);
+    HANDLE t = CreateThread(NULL, 0, AheadScanThread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    for (int i = 0; i < buildThreads; ++i) { t = CreateThread(NULL, 0, AheadBuildWorker, NULL, 0, NULL); if (t) CloseHandle(t); }
+}
+
+// Learn the engine's compute pipeline template (prefix + CS + suffix) keyed by constant-buffer count.
+static void AheadLearnCompute(const std::string& key, const BYTE* cs, size_t csLen, const std::string& dg)
+{
+    if (s_aheadStop || !s_aheadCompute || (!s_ahead && !s_async && !s_aheadWant)) return;
+    if (!cs || csLen < 32) return;
+    // Fast check before walking subobjects or parsing shader declarations
+    AcquireSRWLockShared(&s_aheadLock);
+    bool seen = s_liveLearnSeen.count(dg) != 0;
+    ReleaseSRWLockShared(&s_aheadLock);
+    if (seen) return;
+
+    size_t csStart = std::string::npos, csEnd = 0;
+    UINT64 rsHash = 0;
+    for (size_t q = 0; q + 8 <= key.size(); )
+    {
+        UINT type = *(const UINT*)&key[q];
+        UINT32 len = *(const UINT32*)&key[q + 4];
+        if (q + 8 + len > key.size()) return;
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) { csStart = q; csEnd = q + 8 + len; }
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE && len == 8)
+            rsHash = *(const UINT64*)&key[q + 8];
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS ||
+                 type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS ||
+                 type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS ||
+                 type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
+            return;   // graphics pipeline, not compute
+        q += 8 + len;
+    }
+    if (csStart == std::string::npos || !rsHash) return;
+
+    int cbs = 0;
+    if (ShaderStageAndCbs(cs, csLen, &cbs) != 5 || cbs < 0 || cbs > 64) return;
+    std::string prefix = key.substr(0, csStart);
+    std::string suffix = key.substr(csEnd);
+
+    bool startLive = false, stopLive = false;
+    AcquireSRWLockExclusive(&s_aheadLock);
+    if (s_liveLearnSeen.insert(dg).second)
+    {
+        ComputeLayout& cl = s_layouts[cbs];
+        if (!cl.locked && !cl.conflict)
+        {
+            if (cl.hits == 0)
+            {
+                cl.prefix = std::move(prefix);
+                cl.suffix = std::move(suffix);
+                cl.hits = 1;
+                ++s_liveTotalHits;
+                if (s_liveConfirmed >= 2 && s_liveConflicts == 0 && !s_layoutHave[cbs])
+                {
+                    s_layoutHave[cbs] = true;
+                    ++s_liveLayouts;
+                }
+            }
+            else if (cl.prefix == prefix && cl.suffix == suffix)
+            {
+                ++cl.hits;
+                ++s_liveTotalHits;
+                if (!s_layoutHave[cbs] && cl.hits >= 2)
+                {
+                    s_layoutHave[cbs] = true;
+                    ++s_liveConfirmed;
+                    ++s_liveLayouts;
+                }
+            }
+            else
+            {
+                if (s_layoutHave[cbs]) { s_layoutHave[cbs] = false; --s_liveLayouts; }
+                cl.conflict = true;
+                ++s_liveConflicts;
+                if (s_aheadLiveOnly && s_liveConflicts > s_liveConfirmed + 4)
+                    stopLive = (InterlockedExchange(&s_aheadStop, 1) == 0);
+            }
+        }
+        startLive = !s_ahead && !s_aheadStop && !s_liveStarted && (s_async || s_aheadWant) &&
+                    s_liveConfirmed >= 1 && s_liveTotalHits >= 4 && s_liveConflicts <= s_liveConfirmed;
+    }
+    ReleaseSRWLockExclusive(&s_aheadLock);
+
+    if (stopLive)
+    {
+        WakeAllConditionVariable(&s_abCv);
+        PLOG("AHEAD (live compute): stopped - this engine's compute root signatures vary per shader (%d conflicts)", s_liveConflicts);
+    }
+    else if (startLive) AheadStartLive();
+}
+
 static void AheadInit(const char* ini, const char* dir)
 {
     s_ahead = GetPrivateProfileIntA("Shaders", "Ahead", 0, ini) ? 1 : 0;
+    s_aheadWant = s_ahead;
+    s_aheadCompute = GetPrivateProfileIntA("Shaders", "AheadCompute", 1, ini) ? 1 : 0;
+    s_aheadScanThreads = GetPrivateProfileIntA("Shaders", "AheadScanThreads", 0, ini);   // 0 = automatic
+    if (s_aheadScanThreads < 1 || s_aheadScanThreads > 32) s_aheadScanThreads = AutoThreads(4, 8, 8);   // 12+: 8, 8: 2, 4-6: 1
     if (!s_ahead) return;
     s_aheadThreads = GetPrivateProfileIntA("Shaders", "AheadThreads", 0, ini);
     s_aheadDump = GetPrivateProfileIntA("Shaders", "AheadDump", 0, ini) ? 1 : 0;
     _snprintf_s(s_aheadDumpPath, sizeof(s_aheadDumpPath), _TRUNCATE, "%sglidepath_badcopies.bin", dir);
     if (s_aheadDump) DeleteFileA(s_aheadDumpPath);
-    s_aheadScanThreads = GetPrivateProfileIntA("Shaders", "AheadScanThreads", 0, ini);   // 0 = automatic
-    if (s_aheadScanThreads < 1 || s_aheadScanThreads > 32) s_aheadScanThreads = AutoThreads(4, 8, 8);   // 12+: 8, 8: 2, 4-6: 1
     if (s_aheadThreads <= 0 || s_aheadThreads > 64)
         s_aheadThreads = AutoThreads(3, 4, 16);   // 12+: all but two (4-16), 8: 2, 6: 2, 4: 1
     char path[MAX_PATH]; _snprintf_s(path, sizeof(path), _TRUNCATE, "%sglidepath_recipes.bin", dir);
     FILE* f = NULL;
-    if (fopen_s(&f, path, "rb") || !f) { PLOG("AHEAD: on, but there is no glidepath_recipes.bin - nothing to build ahead"); s_ahead = 0; return; }
+    if (fopen_s(&f, path, "rb") || !f) { PLOG("AHEAD: no glidepath_recipes.bin - %s", s_aheadCompute ? "will learn compute layouts live" : "nothing to build ahead"); s_ahead = 0; return; }
     _fseeki64(f, 0, SEEK_END); long long size = _ftelli64(f); _fseeki64(f, 0, SEEK_SET);
     if (size < 16 || size > (1ll << 30)) { fclose(f); PLOG("AHEAD: glidepath_recipes.bin is unreadable"); s_ahead = 0; return; }
     s_recipeBuf.resize((size_t)size);
@@ -2272,7 +2500,18 @@ static void AheadInit(const char* ini, const char* dir)
         const BYTE* pay = b + q + 5;
         if (kind == 'R' && len >= 8) s_aheadRs[*(const UINT64*)pay] = { pay + 8, len - 8 };
         else if (kind == 'H' && len >= 20) s_aheadCrc[std::string((const char*)pay, 16)] = *(const UINT32*)(pay + 16);
-        else if (kind == 'L' && len >= 12 && *(const UINT32*)pay <= 64) { s_layoutRs[*(const UINT32*)pay] = *(const UINT64*)(pay + 4); s_layoutHave[*(const UINT32*)pay] = true; }
+        else if (kind == 'L' && len >= 12 && *(const UINT32*)pay <= 64)
+        {
+            UINT32 cb = *(const UINT32*)pay;
+            UINT64 rs = *(const UINT64*)(pay + 4);
+            UINT32 one = 1;
+            ComputeLayout& cl = s_layouts[cb];
+            cl.prefix.clear(); cl.suffix.clear();
+            Put32(cl.prefix, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK); Put32(cl.prefix, 4); cl.prefix.append((const char*)&one, 4);
+            Put32(cl.prefix, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE); Put32(cl.prefix, 8); Put64(cl.prefix, rs);
+            cl.locked = true; cl.hits = 2;
+            s_layoutHave[cb] = true;
+        }
         else if (kind == 'P' && len >= 4)
         {
             Recipe r; r.seconds = *(const UINT32*)pay; r.key.assign((const char*)pay + 4, len - 4); r.missing = 0; r.compute = false; r.guess = false;
@@ -2300,11 +2539,11 @@ static void AheadInit(const char* ini, const char* dir)
         q += 5 + len;
     }
     if (s_recipes.empty()) { PLOG("AHEAD: glidepath_recipes.bin holds no pipelines"); s_ahead = 0; return; }
-    s_aheadCompute = GetPrivateProfileIntA("Shaders", "AheadCompute", 1, ini) ? 1 : 0;
     {
         int layouts = 0; for (bool b : s_layoutHave) layouts += b ? 1 : 0;
-        if (!layouts) s_aheadCompute = 0;
-        PLOG("AHEAD: compute pipelines nobody recorded: %s (%d layouts in the recipe file)", s_aheadCompute ? "guessed and built too" : "off", layouts);
+        PLOG("AHEAD: compute pipelines nobody recorded: %s (%d layouts in the recipe file%s)",
+             s_aheadCompute ? "guessed and built too" : "off", layouts,
+             s_aheadCompute ? ", plus live learning" : "");
     }
     s_recipes.reserve(s_recipes.size() + GUESS_MAX);   // guessed ones are added while threads read the list
     PLOG("AHEAD: on - %zu recipes (%d compute), %zu shaders to find in the game's memory, %zu root signatures | %d build threads, %d scan threads",
@@ -2342,7 +2581,8 @@ void PsoInit(const char* ini, const char* dir)
     if (s_asyncThreads <= 0 || s_asyncThreads > 64)
     {
         // Fast stand-in compilation on empty/cold caches while leaving the game enough of the CPU
-        s_asyncThreads = AutoThreads(3, 4, 24);
+        s_asyncAutoThreads = 1;
+        s_asyncThreads = AutoThreads(3, 4, 12);
     }
     s_asyncMaxQueue = GetPrivateProfileIntA("Shaders", "AsyncMaxQueue", 256, ini);
     s_asyncCompute = GetPrivateProfileIntA("Shaders", "AsyncCompute", 0, ini) ? 1 : 0;
@@ -2476,18 +2716,17 @@ HRESULT PsoCreateRootSignature(ID3D12Device* d, UINT node, const void* blob, SIZ
         o->SetPrivateData(GUID_GpRootSigHash, sizeof(h), &h);
         o->Release();
     }
-    if (s_cfg.record)
+    AcquireSRWLockExclusive(&s_lock);
+    if (s_liveRsBytes.size() < 4096 && !s_liveRsBytes.count(h))
+        s_liveRsBytes.emplace(h, std::vector<BYTE>((const BYTE*)blob, (const BYTE*)blob + len));
+    bool fresh = s_cfg.record && s_knownRs.insert(h).second;
+    ReleaseSRWLockExclusive(&s_lock);
+    if (fresh)
     {
-        AcquireSRWLockExclusive(&s_lock);
-        bool fresh = s_knownRs.insert(h).second;
-        ReleaseSRWLockExclusive(&s_lock);
-        if (fresh)
-        {
-            std::string pay;
-            Put64(pay, h);
-            pay.append((const char*)blob, len);
-            Record('R', pay);
-        }
+        std::string pay;
+        Put64(pay, h);
+        pay.append((const char*)blob, len);
+        Record('R', pay);
     }
     return hr;
 }
@@ -2504,6 +2743,8 @@ HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC*
         InterlockedIncrement(&s_notRecordable);
         return orig(d, desc, riid, pp);
     }
+    if (shaders.size() == 1)
+        AheadLearnCompute(key, (const BYTE*)shaders[0].p, shaders[0].n, shaders[0].digest);
     if (s_scout)
     {
         static SRWLOCK once = SRWLOCK_INIT; static std::unordered_set<std::string> asked;

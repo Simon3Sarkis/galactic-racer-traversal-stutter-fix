@@ -152,7 +152,8 @@ public static class SettingCatalog
             SettingKind.Toggle, "0"),
         new(GShaders, "Shaders", "AheadCompute", "Also build effect shaders nobody recorded",
             "Builds compute shaders (used for lighting, particles and post effects) as soon as they appear in memory, " +
-            "even if the recipe file doesn't list them. Covers areas the recipe file doesn't.",
+            "even if no recipe file lists them. With 'Stand-in shaders' on, it also learns the game's compute layouts " +
+            "automatically at runtime without needing a recipe file.",
             SettingKind.Toggle, "1"),
         new(GShaders, "Shaders", "Async", "Stand-in shaders",
             "When the game needs a shader that isn't ready, it gets a stand-in right away and the real one builds " +
